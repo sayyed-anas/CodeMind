@@ -1,0 +1,150 @@
+"""Owner-scoped SQL records. Older single-user tables are never read by the app."""
+
+import json
+import os
+import zlib
+from functools import lru_cache
+from uuid import uuid4
+
+from sqlalchemy import create_engine, text, event
+from .search import ROOT, Index
+
+(ROOT / "data").mkdir(exist_ok=True)
+engine = create_engine(
+    os.getenv("DATABASE_URL") or "sqlite:///" + str(ROOT / "data/codemind.db")
+)
+if engine.dialect.name == "sqlite":
+
+    @event.listens_for(engine, "connect")
+    def configure_sqlite(connection, _):
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=10000")
+
+
+def initialize():
+    binary = "BYTEA" if engine.dialect.name == "postgresql" else "BLOB"
+    schema = [
+        """CREATE TABLE IF NOT EXISTS cm_users (
+            id TEXT PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL)""",
+        """CREATE TABLE IF NOT EXISTS cm_sessions (
+            digest TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES cm_users(id) ON DELETE CASCADE,
+            csrf TEXT NOT NULL, expires BIGINT NOT NULL)""",
+        f"""CREATE TABLE IF NOT EXISTS cm_repos (
+            owner TEXT NOT NULL REFERENCES cm_users(id) ON DELETE CASCADE,
+            id TEXT NOT NULL, revision TEXT NOT NULL, info TEXT NOT NULL, snapshot {binary} NOT NULL,
+            PRIMARY KEY (owner,id))""",
+        """CREATE TABLE IF NOT EXISTS cm_chats (
+            owner TEXT NOT NULL, repo TEXT NOT NULL, id TEXT NOT NULL, history TEXT NOT NULL,
+            updated DOUBLE PRECISION NOT NULL, PRIMARY KEY (owner,repo,id),
+            FOREIGN KEY (owner,repo) REFERENCES cm_repos(owner,id) ON DELETE CASCADE)""",
+        """CREATE TABLE IF NOT EXISTS cm_migrated (
+            old_id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES cm_users(id))""",
+    ]
+    with engine.begin() as db:
+        for statement in schema:
+            db.execute(text(statement))
+
+
+def save(owner, info, data, db=None):
+    row = dict(
+        owner=owner,
+        id=info["id"],
+        revision=uuid4().hex,
+        info=json.dumps(info),
+        snapshot=zlib.compress(json.dumps(data).encode(), 2),
+    )
+    statement = text("""INSERT INTO cm_repos(owner,id,revision,info,snapshot)
+            VALUES (:owner,:id,:revision,:info,:snapshot)
+            ON CONFLICT(owner,id) DO UPDATE SET revision=:revision,info=:info,snapshot=:snapshot""")
+    if db is not None:
+        db.execute(statement, row)
+    else:
+        with engine.begin() as tx:
+            tx.execute(statement, row)
+    return row["revision"]
+
+
+def repos(owner):
+    with engine.connect() as db:
+        return [
+            json.loads(i)
+            for i in db.execute(
+                text(
+                    "SELECT info FROM cm_repos WHERE owner=:owner ORDER BY CASE WHEN id='demo' THEN 0 ELSE 1 END,id"
+                ),
+                dict(owner=owner),
+            ).scalars()
+        ]
+
+
+def revision(owner, repo):
+    with engine.connect() as db:
+        return db.execute(
+            text("SELECT revision FROM cm_repos WHERE owner=:owner AND id=:repo"),
+            dict(owner=owner, repo=repo),
+        ).scalar()
+
+
+@lru_cache(4)
+def data(owner, repo, rev):
+    with engine.connect() as db:
+        blob = db.execute(
+            text(
+                "SELECT snapshot FROM cm_repos WHERE owner=:owner AND id=:repo AND revision=:rev"
+            ),
+            dict(owner=owner, repo=repo, rev=rev),
+        ).scalar()
+    if blob is None:
+        raise KeyError(repo)
+    return json.loads(zlib.decompress(blob))
+
+
+@lru_cache(3)
+def index(owner, repo, rev):
+    return Index(data(owner, repo, rev))
+
+
+def chats(owner, repo):
+    with engine.connect() as db:
+        return [
+            json.loads(i)
+            for i in db.execute(
+                text(
+                    "SELECT history FROM cm_chats WHERE owner=:owner AND repo=:repo ORDER BY updated DESC"
+                ),
+                dict(owner=owner, repo=repo),
+            ).scalars()
+        ]
+
+
+def write_chat(owner, repo, chat, updated, db=None):
+    row = dict(
+        owner=owner, repo=repo, id=chat["id"], history=json.dumps(chat), updated=updated
+    )
+    statement = text("""INSERT INTO cm_chats(owner,repo,id,history,updated)
+            VALUES (:owner,:repo,:id,:history,:updated)
+            ON CONFLICT(owner,repo,id) DO UPDATE SET history=:history, updated=:updated""")
+    if db is not None:
+        db.execute(statement, row)
+    else:
+        with engine.begin() as tx:
+            tx.execute(statement, row)
+
+
+def delete(owner, repo, chat=None):
+    with engine.begin() as db:
+        if chat is not None:
+            result = db.execute(
+                text(
+                    "DELETE FROM cm_chats WHERE owner=:owner AND repo=:repo AND id=:chat"
+                ),
+                dict(owner=owner, repo=repo, chat=chat),
+            )
+        else:
+            result = db.execute(
+                text("DELETE FROM cm_repos WHERE owner=:owner AND id=:repo"),
+                dict(owner=owner, repo=repo),
+            )
+            index.cache_clear()
+            data.cache_clear()
+        return result.rowcount > 0

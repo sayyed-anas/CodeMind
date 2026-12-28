@@ -1,0 +1,13 @@
+HIT  Where are payments declined? | expected src/services/payment.ts | retrieved src/services/payment.ts, README.md, tests/checkout.test.ts
+HIT  How does checkout work? | expected src/api/checkout.ts | retrieved src/api/checkout.ts, tests/checkout.test.ts, src/api/checkout.ts
+HIT  What rejects empty carts? | expected src/services/cart.ts | retrieved src/services/cart.ts, tests/checkout.test.ts
+HIT  Where is the stock for each notebook stored? | expected src/db/products.ts | retrieved src/db/products.ts, src/api/catalog.ts, src/services/cart.ts
+HIT  How are prices formatted? | expected src/utils/currency.ts | retrieved src/utils/currency.ts, src/db/products.ts
+HIT  Which test covers failed payments? | expected tests/checkout.test.ts | retrieved tests/checkout.test.ts, README.md, src/services/payment.ts
+HIT  Which file defines Receipt? | expected src/types/store.ts | retrieved src/types/store.ts, src/db/orders.ts, src/services/payment.ts
+HIT  Where is a confirmed order saved? | expected src/db/orders.ts | retrieved src/db/orders.ts, src/types/store.ts, src/db/orders.ts
+HIT  Which function lists available products? | expected src/api/catalog.ts | retrieved src/api/catalog.ts, src/db/products.ts, src/services/cart.ts
+HIT  What commands run the tests? | expected package.json | retrieved package.json, tests/checkout.test.ts, README.md
+HIT  What are the compiler options? | expected tsconfig.json | retrieved tsconfig.json
+HIT  How do I look up an order by ID? | expected src/db/orders.ts | retrieved src/db/orders.ts, src/db/orders.ts, src/index.ts
+Top 1: 12/12 | Top 3: 12/12

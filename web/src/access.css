@@ -1,0 +1,241 @@
+.auth-shell {
+  min-height: 100dvh;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: #fff;
+}
+.auth-main {
+  padding: clamp(25px, 3.2vw, 64px) 9%;
+  display: flex;
+  flex-direction: column;
+}
+.auth-main .brand {
+  height: auto;
+  padding: 0;
+}
+.auth-center {
+  flex: 1;
+  display: grid;
+  align-items: center;
+  padding: 40px 0 70px;
+}
+.auth-form {
+  width: min(100%, 385px);
+  margin: auto;
+}
+.auth-form h1 {
+  font-size: clamp(25px, 2.3vw, 34px);
+  line-height: 1.22;
+  letter-spacing: -0.04em;
+}
+.auth-form p {
+  color: #647187;
+  margin: 12px 0 30px;
+  line-height: 1.65;
+}
+.auth-form label {
+  display: block;
+  font-weight: 570;
+  font-size: 13px;
+  margin: 19px 0 8px;
+}
+.auth-form small {
+  display: block;
+  margin-top: 7px;
+  line-height: 1.5;
+}
+.auth-field {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  border: 1px solid #d8dfeb;
+  border-radius: 10px;
+  height: 47px;
+  padding: 0 13px;
+  color: #8493aa;
+  box-shadow: 0 1px 3px #0c1f4010;
+}
+.auth-field input {
+  background: transparent;
+  outline: none;
+  min-width: 0;
+  flex: 1;
+  color: #17223e;
+}
+.auth-field:focus-within {
+  border-color: #648bff;
+  box-shadow: 0 0 0 3px #3366ed16;
+}
+.auth-form .primary {
+  display: flex;
+  width: 100%;
+  margin-top: 25px;
+  height: 46px;
+  gap: 12px;
+}
+.auth-form .error {
+  margin-top: 14px;
+}
+.auth-switch {
+  text-align: center;
+  font-size: 13px;
+  color: #68768a;
+  margin-top: 24px;
+}
+.auth-switch button {
+  color: #275adc;
+  font-weight: 620;
+  margin-left: 3px;
+}
+.auth-art {
+  background:
+    radial-gradient(ellipse at 88% 83%, #484acf8c, transparent 64%),
+    radial-gradient(ellipse at 0% 80%, #214ccc, transparent 66%),
+    linear-gradient(140deg, #0c1947, #10246d 60%, #132257);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  color: white;
+  position: relative;
+}
+.auth-art:before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background-image: radial-gradient(#b9d2ff42 0.9px, transparent 1px);
+  background-size: 22px 22px;
+  mask-image: linear-gradient(155deg, #0001, #000 65%, #0005);
+}
+.art-wrap {
+  position: relative;
+  width: min(76%, 495px);
+  padding: 65px 0;
+}
+.eyebrow,
+.art-wrap p,
+.art-node,
+.filename {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.eyebrow {
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: 0.15em;
+  color: #b3caff;
+}
+.art-wrap h2 {
+  font-size: clamp(31px, 3.3vw, 51px);
+  line-height: 1.16;
+  margin: 22px 0 0;
+  font-weight: 620;
+  letter-spacing: -0.048em;
+}
+.art-wrap p {
+  color: #dae6ff;
+  font-size: 13px;
+}
+.art-scene {
+  position: relative;
+  height: 278px;
+  margin: 46px 0 15px;
+  font:
+    13px "JetBrains Mono",
+    monospace;
+}
+.art-scene > svg {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+}
+.snippet,
+.art-node {
+  position: absolute;
+  border: 1px solid #829cff77;
+  background: linear-gradient(135deg, #182c65, #111c45);
+  box-shadow: 0 16px 42px #05123a33;
+  color: #eef4ff;
+  border-radius: 14px;
+}
+.snippet {
+  top: 0;
+  left: 6%;
+  width: 88%;
+  padding: 0 0 16px;
+  overflow: hidden;
+  font-size: clamp(10px, 1.04vw, 13px);
+}
+.snippet .filename {
+  padding: 12px 18px;
+  border-bottom: 1px solid #a7bcff36;
+  color: white;
+  margin-bottom: 13px;
+  font-size: 12px;
+}
+.filename span {
+  margin-left: auto;
+  font: 11px "Inter Variable";
+  color: #a1bcf8;
+}
+.filename svg {
+  color: #7eb1ff;
+}
+.snippet div:not(.filename) {
+  padding: 4px 17px;
+  white-space: nowrap;
+}
+.snippet i {
+  color: #718ac3;
+  font-style: normal;
+  margin-right: 15px;
+}
+.snippet b {
+  color: #daa6ff;
+  font-weight: 400;
+}
+.snippet em {
+  color: #8bdbff;
+  font-style: normal;
+}
+.art-node {
+  top: 70%;
+  padding: 15px 17px;
+  min-width: 35%;
+  justify-content: center;
+  font-size: clamp(11px, 1.04vw, 13px);
+}
+.art-node.first {
+  left: 0;
+}
+.art-node.last {
+  right: 0;
+}
+.art-node.first svg {
+  color: #57ecbf;
+}
+.art-node.last svg {
+  color: #c4abff;
+}
+.profile .icon {
+  margin-left: auto;
+}
+@media (max-width: 880px) {
+  .auth-shell {
+    display: block;
+  }
+  .auth-main {
+    min-height: 100dvh;
+    padding: 30px 7%;
+  }
+  .auth-art {
+    display: none;
+  }
+  .auth-field input {
+    font-size: 16px;
+  }
+  .auth-center {
+    padding-block: 42px;
+  }
+}
