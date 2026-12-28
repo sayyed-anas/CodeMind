@@ -611,13 +611,74 @@ function ImportProgress({ job }) {
     </div>
   );
 }
-function Importer({ close, done, target, uploadMiB }) {
+// A serverless function can buffer a streamed response. Keep the actual work
+// on one POST, and use separate authenticated reads for the progress display.
+async function trackedImport(data, update, signal) {
+  const job = Array.from(crypto.getRandomValues(new Uint8Array(16)), (n) =>
+    n.toString(16).padStart(2, "0"),
+  ).join("");
+  data.set("progress_id", job);
+  const path = "/jobs/" + job;
+  let timer;
+  let stopped = false;
+  let lastPercent = 0;
+  const poller = new AbortController();
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    poller.abort();
+  };
+  signal.addEventListener("abort", stop, { once: true });
+  const check = async () => {
+    if (stopped) return;
+    try {
+      const event = await api(path, null, "GET", poller.signal);
+      if (stopped) return;
+      if (event.repo) {
+        update({ message: "Index saved. Opening repository…", percent: 100 });
+        return;
+      }
+      if (event.error) return;
+      if (event.message && event.percent >= lastPercent) {
+        lastPercent = event.percent;
+        update(event);
+      }
+    } catch (error) {
+      // The POST may still be uploading or waiting for a cold start.
+      // Missing or delayed progress must never restart the import.
+      if (stopped || [401, 403].includes(error.status)) return;
+    }
+    if (!stopped) timer = setTimeout(check, 900);
+  };
+  timer = setTimeout(check, 400);
+  try {
+    return await api("/import", data, "POST", signal);
+  } catch (error) {
+    if (signal.aborted || (error.status && error.status < 500)) throw error;
+    // If the response was lost after commit, recover the same repository.
+    const final = await api(path, null, "GET", signal).catch(() => null);
+    if (final?.repo) return final;
+    if (final?.error) throw Error(final.error);
+    throw Error(
+      "Import connection interrupted. Refresh the repository list before retrying.",
+    );
+  } finally {
+    stop();
+    signal.removeEventListener("abort", stop);
+  }
+}
+function Importer({ close, done, target, uploadMiB, sharedProgress }) {
+  const request = useRef(null);
+  useEffect(() => () => request.current?.abort(), []);
   const [zip, setZip] = useState(target?.kind === "ZIP"),
     [job, setJob] = useState(null),
     [error, fail] = useState("");
   async function submit(e) {
     e.preventDefault();
     if (job) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const { signal } = controller;
     fail("");
     const finish = async (id) => {
       setJob({ message: "Index saved. Opening repository…", percent: 100 });
@@ -632,13 +693,10 @@ function Importer({ close, done, target, uploadMiB }) {
         message: zip ? "Uploading ZIP…" : "Starting GitHub import…",
         percent: null,
       });
-      const { id, repo } = await api(
-        "/import?progress=true",
-        data,
-        "POST",
-        undefined,
-        setJob,
-      );
+      const { id, repo } = sharedProgress
+        ? await trackedImport(data, setJob, signal)
+        : await api("/import?progress=true", data, "POST", signal, setJob);
+      if (signal.aborted) return;
       if (repo) {
         await finish(repo);
         return;
@@ -648,7 +706,8 @@ function Importer({ close, done, target, uploadMiB }) {
           "No import result received. Check the repository list before retrying.",
         );
       while (true) {
-        const info = await api("/jobs/" + id);
+        const info = await api("/jobs/" + id, null, "GET", signal);
+        if (signal.aborted) return;
         if (info.error) throw Error(info.error);
         if (info.repo) {
           await finish(info.repo);
@@ -658,6 +717,7 @@ function Importer({ close, done, target, uploadMiB }) {
         await new Promise((r) => setTimeout(r, 550));
       }
     } catch (e) {
+      if (signal.aborted) return;
       setJob(null);
       fail(e.message);
     }
@@ -742,7 +802,15 @@ function Importer({ close, done, target, uploadMiB }) {
         )}
         <button className="primary" disabled={!!job}>
           {job ? <LoaderCircle className="animate-spin" /> : <Import />}
-          {job ? "Indexing…" : target ? "Refresh index" : "Import and index"}
+          {job
+            ? job.percent == null
+              ? "Starting import…"
+              : job.percent === 100
+                ? "Opening repository…"
+                : "Importing · " + job.percent + "%"
+            : target
+              ? "Refresh index"
+              : "Import and index"}
         </button>
       </form>
     </Modal>
@@ -974,6 +1042,7 @@ function App({ user, logout }) {
     [repo, pick] = useState(null),
     [data, setData] = useState(null),
     [uploadMiB, setUploadMiB] = useState(4),
+    [sharedProgress, setSharedProgress] = useState(false),
     [groq, setGroq] = useState(false);
   const [view, setView] = useState("chat"),
     [chatId, select] = useState(null),
@@ -1127,6 +1196,7 @@ function App({ user, logout }) {
         setList(all.repos);
         setGroq(all.groq);
         setUploadMiB(all.upload_mib || 4);
+        setSharedProgress(all.shared_progress === true);
         defaultMode.current = all.groq ? "groq" : "local";
         const valid = new Set(all.repos.map((r) => r.id));
         for (const key of recent.current.keys()) {
@@ -1807,6 +1877,7 @@ function App({ user, logout }) {
       {dialog?.type === "import" && (
         <Importer
           uploadMiB={uploadMiB}
+          sharedProgress={sharedProgress}
           target={dialog.target}
           close={close}
           done={async (id) => {

@@ -102,7 +102,8 @@ def groq_ready():
 def health():
     with store.engine.connect() as connection:
         connection.exec_driver_sql("SELECT 1")
-    return {"ok": True, "database": store.engine.dialect.name}
+    return {"ok": True, "database": store.engine.dialect.name,
+            "import_progress": "shared-v2" if store.SERVERLESS else "local"}
 
 
 @app.get("/api/repos")
@@ -111,6 +112,7 @@ def list_repos(owner: Owner):
         repos=store.repos(owner),
         groq=groq_ready(),
         upload_mib=4 if store.SERVERLESS else 15,
+        shared_progress=store.SERVERLESS,
     )
 
 
@@ -217,6 +219,33 @@ def run_import(owner, job, name, url, branch, raw, target, report=None):
     return result
 
 
+def tracked_import(owner, job, args):
+    """Keep the POST alive while other requests read committed progress from SQL."""
+    if not store.begin_import(owner, job):
+        raise HTTPException(409, "This import ID is already in use.")
+    last_write = 0.0
+
+    def report(event):
+        nonlocal last_write
+        percent = event.get("percent")
+        # Limit write traffic while embedding hundreds of batches. Always save
+        # milestones and the terminal outcome, including errors.
+        if percent is not None and 15 < percent < 96 and time.monotonic() - last_write < 0.8:
+            return
+        try:
+            store.set_import_status(owner, job, event)
+        except Exception:
+            # Do not turn a saved repository into a failure on a status write.
+            logging.exception("Could not persist import progress")
+        last_write = time.monotonic()
+
+    result = run_import(owner, None, *args, report=report)
+    report(result)
+    if "error" in result:
+        raise HTTPException(400, result["error"])
+    return result
+
+
 async def import_events(owner, name, url, branch, raw, target):
     """Stream one import within this request, without a cross-instance job ID."""
     loop = asyncio.get_running_loop()
@@ -249,6 +278,7 @@ def start_import(
     target: str = Form(""),
     archive: UploadFile | None = File(None),
     progress: bool = False,
+    progress_id: str | None = Form(None, pattern=r"^[0-9a-f]{32}$"),
 ):
     raw = archive.file.read(ingest.MAX_ZIP + 1) if archive else None
     name = Path(archive.filename or "project.zip").stem[:80] if archive else ""
@@ -270,6 +300,8 @@ def start_import(
         if raw is not None and len(raw) > 4 * 1024**2:
             raise HTTPException(413, "Choose a ZIP of 4 MiB or less.")
         args = (name, url.strip() if not archive else "", branch.strip(), raw, target)
+        if progress_id:
+            return tracked_import(owner, progress_id, args)
         if progress:
             return StreamingResponse(
                 import_events(owner, *args),
@@ -306,7 +338,7 @@ def start_import(
 
 @app.get("/api/jobs/{job}")
 def status(owner: Owner, job: str):
-    result = jobs.get((owner, job))
+    result = store.import_status(owner, job) if store.SERVERLESS else jobs.get((owner, job))
     if result is None:
         raise HTTPException(404, "Job not found.")
     return result

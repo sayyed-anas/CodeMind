@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import zlib
 from functools import lru_cache
 from uuid import uuid4
@@ -57,6 +58,11 @@ def initialize():
             FOREIGN KEY (owner,repo) REFERENCES cm_repos(owner,id) ON DELETE CASCADE)""",
         """CREATE INDEX IF NOT EXISTS cm_recent_chats
             ON cm_chats(owner, repo, updated DESC, id)""",
+        """CREATE TABLE IF NOT EXISTS cm_import_status (
+            owner TEXT NOT NULL REFERENCES cm_users(id) ON DELETE CASCADE,
+            job TEXT NOT NULL, payload TEXT NOT NULL, updated BIGINT NOT NULL,
+            PRIMARY KEY (owner,job))""",
+        """CREATE INDEX IF NOT EXISTS cm_import_expiry ON cm_import_status(updated)""",
         """CREATE TABLE IF NOT EXISTS cm_migrated (
             old_id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES cm_users(id))""",
     ]
@@ -64,7 +70,8 @@ def initialize():
         if engine.dialect.name == "postgresql":
             # Avoid a lock and a sequence of DDL round trips on every cold start.
             names = ("cm_users", "cm_sessions", "cm_repos", "cm_chats",
-                     "cm_repo_views", "cm_recent_chats", "cm_migrated")
+                     "cm_repo_views", "cm_recent_chats", "cm_migrated",
+                     "cm_import_status", "cm_import_expiry")
             check = " AND ".join(f"to_regclass('{name}') IS NOT NULL" for name in names)
             if db.execute(text("SELECT " + check)).scalar():
                 return
@@ -72,6 +79,42 @@ def initialize():
             db.execute(text("SELECT pg_advisory_xact_lock(7815319002)"))
         for statement in schema:
             db.execute(text(statement))
+
+
+IMPORT_STATUS_TTL = 3600
+
+
+def begin_import(owner, job):
+    """Reserve an account-scoped ID before starting synchronous serverless work."""
+    now = int(time.time())
+    with engine.begin() as db:
+        db.execute(text("DELETE FROM cm_import_status WHERE updated < :cutoff"),
+                   {"cutoff": now - IMPORT_STATUS_TTL})
+        inserted = db.execute(text("""
+            INSERT INTO cm_import_status(owner,job,payload,updated)
+            VALUES (:owner,:job,:payload,:now)
+            ON CONFLICT(owner,job) DO NOTHING RETURNING job
+        """), dict(owner=owner, job=job, now=now,
+                   payload=json.dumps(dict(message="Starting import", percent=0))))
+        return inserted.scalar() is not None
+
+
+def set_import_status(owner, job, event):
+    # Commit separately so other function instances can read each checkpoint.
+    with engine.begin() as db:
+        db.execute(text("""
+            UPDATE cm_import_status SET payload=:payload, updated=:now
+            WHERE owner=:owner AND job=:job
+        """), dict(owner=owner, job=job, payload=json.dumps(event), now=int(time.time())))
+
+
+def import_status(owner, job):
+    with engine.connect() as db:
+        payload = db.execute(text("""
+            SELECT payload FROM cm_import_status
+            WHERE owner=:owner AND job=:job AND updated>=:cutoff
+        """), dict(owner=owner, job=job, cutoff=int(time.time()) - IMPORT_STATUS_TTL)).scalar()
+    return json.loads(payload) if payload is not None else None
 
 
 def overview_data(d):
