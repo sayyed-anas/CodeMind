@@ -51,15 +51,102 @@ def initialize():
             owner TEXT NOT NULL, repo TEXT NOT NULL, id TEXT NOT NULL, history TEXT NOT NULL,
             updated DOUBLE PRECISION NOT NULL, PRIMARY KEY (owner,repo,id),
             FOREIGN KEY (owner,repo) REFERENCES cm_repos(owner,id) ON DELETE CASCADE)""",
+        """CREATE TABLE IF NOT EXISTS cm_repo_views (
+            owner TEXT NOT NULL, repo TEXT NOT NULL, revision TEXT NOT NULL,
+            metadata TEXT NOT NULL, PRIMARY KEY (owner,repo),
+            FOREIGN KEY (owner,repo) REFERENCES cm_repos(owner,id) ON DELETE CASCADE)""",
+        """CREATE INDEX IF NOT EXISTS cm_recent_chats
+            ON cm_chats(owner, repo, updated DESC, id)""",
         """CREATE TABLE IF NOT EXISTS cm_migrated (
             old_id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES cm_users(id))""",
     ]
     with engine.begin() as db:
         if engine.dialect.name == "postgresql":
+            # Avoid a lock and a sequence of DDL round trips on every cold start.
+            names = ("cm_users", "cm_sessions", "cm_repos", "cm_chats",
+                     "cm_repo_views", "cm_recent_chats", "cm_migrated")
+            check = " AND ".join(f"to_regclass('{name}') IS NOT NULL" for name in names)
+            if db.execute(text("SELECT " + check)).scalar():
+                return
             # Serialize first-run table creation across concurrent cold starts.
             db.execute(text("SELECT pg_advisory_xact_lock(7815319002)"))
         for statement in schema:
             db.execute(text(statement))
+
+
+def overview_data(d):
+    # Only fields required by the explorer, graph and settings. Never store
+    # source bodies or numerical embeddings in this compact projection.
+    return dict(
+        files={p: len(body.encode()) for p, body in d["files"].items()},
+        symbols=[
+            {k: c[k] for k in ("path", "start", "end", "symbol")}
+            for c in d["chunks"] if c["symbol"]
+        ],
+        edges=d["edges"], chunks=len(d["chunks"]),
+        reused=d["reused"], embedded=d["embedded"],
+    )
+
+
+def _save_view(db, owner, repo, rev, view):
+    # A read of a pre-upgrade snapshot must not overwrite a newer revision.
+    db.execute(text("""
+        INSERT INTO cm_repo_views(owner,repo,revision,metadata)
+        SELECT owner,id,revision,:metadata FROM cm_repos
+        WHERE owner=:owner AND id=:repo AND revision=:rev
+        ON CONFLICT(owner,repo) DO UPDATE SET
+        revision=excluded.revision, metadata=excluded.metadata
+    """), dict(owner=owner, repo=repo, rev=rev,
+               metadata=json.dumps(view, separators=(",", ":"))))
+
+
+def workspace(owner, repo):
+    """Load the file inventory, chat list and latest chat in one round trip."""
+    # Both expressions run on the database, so older transcripts and their
+    # quoted source excerpts never have to cross the network to list titles.
+    title = ("CAST(history AS json) ->> 'title'" if engine.dialect.name == "postgresql"
+             else "json_extract(history, '$.title')")
+    query = text(f"""
+        SELECT 0 AS kind, r.revision AS ident, v.metadata AS payload, 0 AS stamp
+        FROM cm_repos r LEFT JOIN cm_repo_views v
+          ON v.owner=r.owner AND v.repo=r.id AND v.revision=r.revision
+        WHERE r.owner=:owner AND r.id=:repo
+        UNION ALL
+        SELECT 1 AS kind, id AS ident,
+          CASE WHEN id=(SELECT id FROM cm_chats
+              WHERE owner=:owner AND repo=:repo ORDER BY updated DESC,id LIMIT 1)
+            THEN history ELSE {title} END AS payload, updated AS stamp
+        FROM cm_chats WHERE owner=:owner AND repo=:repo
+        ORDER BY kind, stamp DESC, ident
+    """)
+    with engine.connect() as db:
+        rows = db.execute(query, dict(owner=owner, repo=repo)).all()
+    if not rows or rows[0].kind != 0:
+        return None
+    _, rev, metadata, _ = rows[0]
+    if metadata is None:
+        # Existing projects are upgraded only on first open. No re-embedding.
+        view = overview_data(data(owner, repo, rev))
+        with engine.begin() as db:
+            _save_view(db, owner, repo, rev, view)
+    else:
+        view = json.loads(metadata)
+    chat_list = [
+        json.loads(row.payload) if pos == 0 else
+        {"id": row.ident, "title": row.payload or "Conversation"}
+        for pos, row in enumerate(rows[1:])
+    ]
+    return dict(revision=rev, **view, chats=chat_list)
+
+
+def chat_by_id(owner, repo, cid):
+    if not cid:
+        return None
+    with engine.connect() as db:
+        raw = db.execute(text("""SELECT history FROM cm_chats
+            WHERE owner=:owner AND repo=:repo AND id=:cid"""),
+            dict(owner=owner, repo=repo, cid=cid)).scalar()
+    return json.loads(raw) if raw is not None else None
 
 
 def save(owner, info, data, db=None):
@@ -73,11 +160,17 @@ def save(owner, info, data, db=None):
     statement = text("""INSERT INTO cm_repos(owner,id,revision,info,snapshot)
             VALUES (:owner,:id,:revision,:info,:snapshot)
             ON CONFLICT(owner,id) DO UPDATE SET revision=:revision,info=:info,snapshot=:snapshot""")
+    view = overview_data(data)
+
+    def persist(tx):
+        tx.execute(statement, row)
+        _save_view(tx, owner, info["id"], row["revision"], view)
+
     if db is not None:
-        db.execute(statement, row)
+        persist(db)
     else:
         with engine.begin() as tx:
-            tx.execute(statement, row)
+            persist(tx)
     return row["revision"]
 
 

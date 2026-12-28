@@ -94,10 +94,11 @@ const modes = {
 };
 const steps = [Globe, ShoppingCart, CreditCard, Database];
 const mark = <img className="mark" src="/mark.svg" alt="" />;
-async function api(path, data, method) {
+async function api(path, data, method, signal) {
   const res = await fetch("/api" + path, {
     method: method || (data ? "POST" : "GET"),
     cache: "no-store",
+    signal,
     credentials: "same-origin",
     headers: requestHeaders(),
     ...(data instanceof FormData
@@ -116,12 +117,15 @@ async function api(path, data, method) {
   const obj = await res
     .json()
     .catch(() => ({ detail: "Unexpected server response" }));
-  if (!res.ok)
-    throw Error(
+  if (!res.ok) {
+    const error = Error(
       typeof obj.detail === "string"
         ? obj.detail
         : "Check your input and try again.",
     );
+    error.status = res.status;
+    throw error;
+  }
   return obj;
 }
 function download(name, text) {
@@ -218,7 +222,13 @@ function Flow({ turn, open, expand }) {
     </div>
   );
 }
-function Turn({ turn: t, open, modal, copy, initials }) {
+const Turn = React.memo(function Turn({
+  turn: t,
+  open,
+  modal,
+  copy,
+  initials,
+}) {
   const [show, setShow] = useState(!t.flow && t.mode !== "Groq");
   const go = (s) => open({ ...s, revision: t.revision });
   return (
@@ -282,6 +292,25 @@ function Turn({ turn: t, open, modal, copy, initials }) {
         </div>
       )}
     </article>
+  );
+});
+
+// Render the newest exchanges first. Only mount older Markdown on request.
+// Keep the complete conversation available for export and follow-up questions.
+function Transcript({ chat, open, modal, copy, initials }) {
+  const [visible, setVisible] = useState(3);
+  const start = Math.max(0, chat.turns.length - visible);
+  return (
+    <>
+      {start > 0 && (
+        <button className="secondary" onClick={() => setVisible((n) => n + 10)}>
+          Show earlier messages ({start})
+        </button>
+      )}
+      {chat.turns.slice(start).map((t, i) => (
+        <Turn key={start + i} turn={t} {...{ open, modal, copy, initials }} />
+      ))}
+    </>
   );
 }
 function answerText(t) {
@@ -398,10 +427,16 @@ function Breakdown({ files }) {
     </div>
   );
 }
-function Explorer({ files, open, active, close }) {
+const Explorer = React.memo(function Explorer({ files, open, active, close }) {
   const [filter, setFilter] = useState(""),
-    [closed, setClosed] = useState(
-      new Set(["tests", "src/types", "src/utils"]),
+    [closed, setClosed] = useState(() =>
+      Object.keys(files).length > 120
+        ? new Set(
+            Object.keys(files)
+              .filter((p) => p.includes("/"))
+              .map((p) => p.split("/")[0]),
+          )
+        : new Set(["tests", "src/types", "src/utils"]),
     );
   const dir = tree(
     Object.keys(files).filter((p) =>
@@ -457,7 +492,7 @@ function Explorer({ files, open, active, close }) {
       <Breakdown files={files} />
     </aside>
   );
-}
+});
 function Viewer({ file: f, close, copy, focus }) {
   const ref = useRef(null);
   useEffect(() => {
@@ -522,7 +557,10 @@ function Importer({ close, done, target, uploadMiB }) {
       if (target) data.set("target", target.id);
       if (zip && data.get("archive").size > uploadMiB * 1024 * 1024)
         throw Error("Choose a ZIP of " + uploadMiB + " MiB or less.");
-      setJob({ message: "Indexing source files. Keep this window open.", percent: null });
+      setJob({
+        message: "Indexing source files. Keep this window open.",
+        percent: null,
+      });
       const { id, repo } = await api("/import", data);
       if (repo) {
         await done(repo);
@@ -597,15 +635,17 @@ function Importer({ close, done, target, uploadMiB }) {
           </>
         )}
         <small>
-          ZIP uploads up to {uploadMiB} MiB. Up to 350 files and 2 MiB of source. Remove secrets
-          before importing. If configured, Groq is the default for chat. Choose
-          Local search before asking about private code.
+          ZIP uploads up to {uploadMiB} MiB. Up to 350 files and 2 MiB of
+          source. Remove secrets before importing. If configured, Groq is the
+          default for chat. Choose Local search before asking about private
+          code.
         </small>
         {job && (
           <>
             <progress max="100" value={job.percent ?? undefined} />
             <small>
-              {job.message}{job.percent != null && " · " + job.percent + "%"}
+              {job.message}
+              {job.percent != null && " · " + job.percent + "%"}
             </small>
           </>
         )}
@@ -857,6 +897,16 @@ function App({ user, logout }) {
     [pending, setPending] = useState(""),
     [toast, setToast] = useState("");
   const defaultMode = useRef("local");
+  // Keep recent repository details only in this signed-in component.
+  const recent = useRef(new Map());
+  const repoRequest = useRef(null);
+  const warmups = useRef(new Map());
+  const hoverTimer = useRef(null);
+  const activeRequest = useRef(null);
+  const modifying = useRef(new Set());
+  const [opening, setOpening] = useState(null);
+  const [chatError, setChatError] = useState("");
+  const [retryChat, setRetryChat] = useState(0);
   const navVersion = useRef(0),
     area = useRef(null),
     scroll = useRef(null),
@@ -891,30 +941,211 @@ function App({ user, logout }) {
     setMode(defaultMode.current);
     navigate("chat");
   }
-  async function load(id) {
+  function remember(id, details) {
+    const cache = recent.current;
+    cache.delete(id);
+    // Keep at most one complete conversation per cached repository.
+    const chats = details.chats.map((c, i) =>
+      i ? { id: c.id, title: c.title } : c,
+    );
+    cache.set(id, { details: { ...details, chats }, at: Date.now() });
+    if (cache.size > 6) cache.delete(cache.keys().next().value);
+  }
+
+  function stopWarmups() {
+    clearTimeout(hoverTimer.current);
+    for (const w of warmups.current.values()) w.controller.abort();
+    warmups.current.clear();
+  }
+  function fetchOverview(id, signal) {
+    return api(
+      "/repos/" + encodeURIComponent(id) + "?compact=true",
+      null,
+      "GET",
+      signal,
+    );
+  }
+  // Speculate only within the current account. If a click arrives during a
+  // warmup, it consumes that exact promise instead of issuing another request.
+  function warm(id) {
+    if (
+      navigator.connection?.saveData ||
+      document.hidden ||
+      modifying.current.has(id) ||
+      activeRequest.current === id ||
+      warmups.current.has(id) ||
+      warmups.current.size >= 2 ||
+      recent.current.has(id)
+    )
+      return;
+    const controller = new AbortController();
+    const entry = { controller };
+    warmups.current.set(id, entry);
+    entry.promise = fetchOverview(id, controller.signal)
+      .then((details) => {
+        if (controller.signal.aborted) return null;
+        if (warmups.current.get(id) === entry) remember(id, details);
+        return details;
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (warmups.current.get(id) === entry) warmups.current.delete(id);
+      });
+    return entry.promise;
+  }
+  function anticipate(id) {
+    clearTimeout(hoverTimer.current);
+    if (id !== repo?.id) hoverTimer.current = setTimeout(() => warm(id), 110);
+  }
+  function beginMutation(id) {
+    repoRequest.current?.abort();
+    stopWarmups();
+    recent.current.delete(id);
+    modifying.current.add(id);
+  }
+
+  async function load(id, sidebar = false) {
+    popup("");
+    clearTimeout(hoverTimer.current);
+    if (sidebar && !opening && id === repo?.id) return;
+    repoRequest.current?.abort();
+    const controller = new AbortController();
+    repoRequest.current = controller;
+    const { signal } = controller;
     const ticket = ++seq.current;
-    try {
-      const all = await api("/repos"),
-        chosen = all.repos.find((r) => r.id === id) || all.repos[0];
-      const details = await api("/repos/" + chosen.id);
-      if (ticket !== seq.current) return;
+    const obsolete = () => signal.aborted || ticket !== seq.current;
+    setPending("");
+    let chosen = sidebar && list.find((r) => r.id === id);
+    let displayed = false;
+    const display = (details) => {
       setData(details);
-      setList(all.repos);
-      setGroq(all.groq);
-      setUploadMiB(all.upload_mib || 4);
-      defaultMode.current = all.groq ? "groq" : "local";
-      setMode(defaultMode.current);
+      setOpening(null);
       pick(chosen);
       sessionStorage.setItem("cm.repo." + user.id, chosen.id);
-      setPending("");
+      setMode(defaultMode.current);
       navigate("chat", details.chats[0]?.id);
+      displayed = true;
+    };
+    try {
+      // Only startup, import, refresh or deletion need a fresh repo list.
+      if (!chosen) {
+        stopWarmups();
+        const all = await api("/repos", null, "GET", signal);
+        if (obsolete()) return;
+        chosen = all.repos.find((r) => r.id === id) || all.repos[0];
+        if (!chosen) throw Error("No repositories available.");
+        setList(all.repos);
+        setGroq(all.groq);
+        setUploadMiB(all.upload_mib || 4);
+        defaultMode.current = all.groq ? "groq" : "local";
+        const valid = new Set(all.repos.map((r) => r.id));
+        for (const key of recent.current.keys()) {
+          if (!valid.has(key) || key === chosen.id) recent.current.delete(key);
+        }
+      }
+      activeRequest.current = chosen.id;
+      const cache = recent.current;
+      const cached = cache.get(chosen.id);
+      const age = cached ? Date.now() - cached.at : Infinity;
+      if (cached && age < 10 * 60_000) {
+        // Moving the entry keeps it hot without extending its freshness.
+        cache.delete(chosen.id);
+        cache.set(chosen.id, cached);
+        display(cached.details);
+        if (age < 30_000) return;
+      } else {
+        recent.current.delete(chosen.id);
+        setOpening(chosen);
+        close();
+      }
+      const navigation = navVersion.current;
+      const warmup = warmups.current.get(chosen.id);
+      let details;
+      if (warmup) {
+        warmups.current.delete(chosen.id);
+        signal.addEventListener("abort", () => warmup.controller.abort(), {
+          once: true,
+        });
+        details = await warmup.promise;
+        if (obsolete()) return;
+      }
+      if (!details) details = await fetchOverview(chosen.id, signal);
+      if (obsolete()) return;
+      remember(chosen.id, details);
+      if (!displayed) display(details);
+      else if (navigation === navVersion.current) {
+        // Revalidate without resetting the composer or changing the active view.
+        setData(details);
+        select((old) => (details.chats.some((c) => c.id === old) ? old : null));
+        if (cached.details.revision !== details.revision) focus("");
+      }
     } catch (e) {
+      if (obsolete()) return;
+      setOpening(null);
+      if (sidebar && e.status === 404) {
+        recent.current.delete(id);
+        return load("demo");
+      }
       notify(e.message);
+    } finally {
+      if (ticket === seq.current) activeRequest.current = null;
     }
   }
   useEffect(() => {
     load(sessionStorage.getItem("cm.repo." + user.id));
+    return () => {
+      seq.current++;
+      repoRequest.current?.abort();
+      stopWarmups();
+      recent.current.clear();
+      clearTimeout(timer.current);
+    };
   }, []);
+
+  // Start only after the first workspace has painted. Keep background work
+  // bounded and sequential, even if the account has hundreds of repositories.
+  const ready = !!data;
+  useEffect(() => {
+    if (!ready || list.length < 2) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      const candidates = list.filter(
+        (r) => r.id !== repo?.id && r.id !== "demo",
+      );
+      if (repo?.id !== "demo" && list.some((r) => r.id === "demo"))
+        candidates.push({ id: "demo" });
+      for (const r of candidates.slice(0, 2)) {
+        if (cancelled || document.hidden) break;
+        await warm(r.id);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [ready, list]);
+
+  // Older conversations arrive as titles. Fetch only the selected transcript.
+  const missingChat = chat && !chat.turns ? chat.id : null;
+  useEffect(() => {
+    setChatError("");
+    if (opening || !missingChat) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const ticket = seq.current;
+    api(url + "/chats/" + encodeURIComponent(missingChat), null, "GET", signal)
+      .then((full) => {
+        if (signal.aborted || ticket !== seq.current) return;
+        setData((d) => ({
+          ...d,
+          chats: d.chats.map((c) => (c.id === full.id ? full : c)),
+        }));
+      })
+      .catch((e) => {
+        if (!signal.aborted && ticket === seq.current) setChatError(e.message);
+      });
+    return () => controller.abort();
+  }, [url, opening, missingChat, retryChat]);
   useEffect(() => {
     const key = (e) => {
       if (e.key === "Escape") {
@@ -942,23 +1173,34 @@ function App({ user, logout }) {
       window.removeEventListener("resize", resize);
     };
   }, []);
-  async function open(s) {
-    try {
-      let file = s;
-      if (s.revision && s.revision !== data.revision && s.body)
-        file = { ...s, stale: true };
-      else
-        file = {
-          ...s,
-          ...(await api(url + "/file?path=" + encodeURIComponent(s.path))),
-        };
-      modal({ type: "file", file });
-    } catch (e) {
-      notify(e.message);
-    }
-  }
+  const open = React.useCallback(
+    async (s) => {
+      const ticket = seq.current;
+      try {
+        let file = s;
+        if (s.revision && s.revision !== data.revision && s.body)
+          file = { ...s, stale: true };
+        else
+          file = {
+            ...s,
+            ...(await api(url + "/file?path=" + encodeURIComponent(s.path))),
+          };
+        if (ticket === seq.current) modal({ type: "file", file });
+      } catch (e) {
+        if (ticket === seq.current) notify(e.message);
+      }
+    },
+    [url, data?.revision],
+  );
+  const closeExplorer = React.useCallback(() => setRight(false), []);
+  const latestSources = chat?.turns?.at(-1)?.sources;
+  const activePaths = React.useMemo(
+    () => latestSources?.map((s) => s.path),
+    [latestSources],
+  );
   async function send() {
-    if (!q.trim() || pending) return;
+    if (!q.trim() || pending || missingChat || opening) return;
+    beginMutation(repo.id);
     const question = q.trim(),
       ticket = seq.current,
       origin = navVersion.current;
@@ -978,26 +1220,36 @@ function App({ user, logout }) {
         chat: chat?.id,
         mode,
       });
-      if (ticket !== seq.current) return;
-      setData((d) => ({
+      if (ticket !== seq.current) {
+        recent.current.delete(repo.id);
+        return;
+      }
+      const withAnswer = (d) => ({
         ...d,
         chats: [result, ...d.chats.filter((c) => c.id !== result.id)],
-      }));
+      });
+      remember(repo.id, withAnswer(data));
+      setData(withAnswer);
       if (origin === navVersion.current) {
         select(result.id);
         bottom();
       }
     } catch (e) {
+      if (ticket !== seq.current) return;
       notify(e.message);
       if (origin === navVersion.current) setQ(question);
     } finally {
+      modifying.current.delete(repo.id);
       if (ticket === seq.current) setPending("");
     }
   }
   async function remove() {
+    beginMutation(repo.id);
+    const ticket = seq.current;
     try {
       if (dialog.chat) {
         await api(url + "/chats/" + dialog.chat.id, null, "DELETE");
+        if (ticket !== seq.current) return;
         setData((d) => ({
           ...d,
           chats: d.chats.filter((c) => c.id !== dialog.chat.id),
@@ -1005,21 +1257,25 @@ function App({ user, logout }) {
         if (chat?.id === dialog.chat.id) navigate("chat");
       } else {
         await api(url, null, "DELETE");
+        if (ticket !== seq.current) return;
         await load("demo");
       }
       close();
     } catch (e) {
       notify(e.message);
+    } finally {
+      modifying.current.delete(repo.id);
+      recent.current.delete(repo.id);
     }
   }
-  const copy = async (text) => {
+  const copy = React.useCallback(async (text) => {
     try {
       await navigator.clipboard.writeText(text);
       notify("Copied to clipboard");
     } catch {
       notify("Clipboard unavailable. Select the text to copy it.");
     }
-  };
+  }, []);
   const importer = (target) => {
     popup("");
     modal({ type: "import", target });
@@ -1063,10 +1319,10 @@ function App({ user, logout }) {
             <button className="repo" onClick={() => toggle("repo")}>
               <Github />
               <div className="min-w-0">
-                <b className="truncate block">{repo.name}</b>
+                <b className="truncate block">{(opening || repo).name}</b>
                 <small>
                   <GitBranch />
-                  {repo.branch}
+                  {(opening || repo).branch}
                 </small>
               </div>
               <ChevronsUpDown />
@@ -1075,10 +1331,17 @@ function App({ user, logout }) {
               <div className="popover">
                 <small>Repositories</small>
                 {list.map((r) => (
-                  <button key={r.id} onClick={() => load(r.id)}>
+                  <button
+                    key={r.id}
+                    onClick={() => load(r.id, true)}
+                    onPointerEnter={() => anticipate(r.id)}
+                    onPointerLeave={() => clearTimeout(hoverTimer.current)}
+                    onFocus={() => anticipate(r.id)}
+                    onBlur={() => clearTimeout(hoverTimer.current)}
+                  >
                     <Box />
                     <span className="truncate">{r.name}</span>
-                    {r.id === repo.id && <Check />}
+                    {r.id === (opening || repo).id && <Check />}
                   </button>
                 ))}
                 <button className="blue" onClick={() => importer(null)}>
@@ -1088,58 +1351,62 @@ function App({ user, logout }) {
               </div>
             )}
           </div>
-          <button className="primary new" onClick={newChat}>
-            <Plus />
-            New chat<kbd>Ctrl J</kbd>
-          </button>
-          {[
-            [Search, "search"],
-            [Network, "graph"],
-            [BookOpen, "docs"],
-          ].map(([Icon, k]) => (
-            <button
-              key={k}
-              className={"navitem " + (view === k ? "current" : "")}
-              onClick={() => navigate(k)}
-            >
-              <Icon />
-              {modes[k]}
-              {k === "search" && <kbd>Ctrl K</kbd>}
-            </button>
-          ))}
-          <h4>Recent chats</h4>
-          <div className="recent">
-            {data.chats.map((c) => (
-              <div
-                className={"rowline " + (chat === c ? "current" : "")}
-                key={c.id}
-              >
+          {!opening && (
+            <>
+              <button className="primary new" onClick={newChat}>
+                <Plus />
+                New chat<kbd>Ctrl J</kbd>
+              </button>
+              {[
+                [Search, "search"],
+                [Network, "graph"],
+                [BookOpen, "docs"],
+              ].map(([Icon, k]) => (
                 <button
-                  className="navitem"
-                  onClick={() => navigate("chat", c.id)}
+                  key={k}
+                  className={"navitem " + (view === k ? "current" : "")}
+                  onClick={() => navigate(k)}
                 >
-                  <MessageSquare />
-                  <span className="truncate">{c.title}</span>
+                  <Icon />
+                  {modes[k]}
+                  {k === "search" && <kbd>Ctrl K</kbd>}
                 </button>
-                <button
-                  className="del"
-                  title="Delete chat"
-                  onClick={() => modal({ type: "remove", chat: c })}
-                >
-                  <Trash2 />
-                </button>
+              ))}
+              <h4>Recent chats</h4>
+              <div className="recent">
+                {data.chats.map((c) => (
+                  <div
+                    className={"rowline " + (chat === c ? "current" : "")}
+                    key={c.id}
+                  >
+                    <button
+                      className="navitem"
+                      onClick={() => navigate("chat", c.id)}
+                    >
+                      <MessageSquare />
+                      <span className="truncate">{c.title}</span>
+                    </button>
+                    <button
+                      className="del"
+                      title="Delete chat"
+                      onClick={() => modal({ type: "remove", chat: c })}
+                    >
+                      <Trash2 />
+                    </button>
+                  </div>
+                ))}
+                {!data.chats.length && <small>No conversations yet</small>}
               </div>
-            ))}
-            {!data.chats.length && <small>No conversations yet</small>}
-          </div>
-          <button className="navitem" onClick={() => importer(null)}>
-            <Plus />
-            Import repository
-          </button>
-          <button className="navitem" onClick={settings}>
-            <Settings />
-            Settings
-          </button>
+              <button className="navitem" onClick={() => importer(null)}>
+                <Plus />
+                Import repository
+              </button>
+              <button className="navitem" onClick={settings}>
+                <Settings />
+                Settings
+              </button>
+            </>
+          )}
           <div className="profile">
             <span className="avatar">{initials}</span>
             <div className="min-w-0">
@@ -1159,223 +1426,255 @@ function App({ user, logout }) {
           </div>
         </aside>
       )}
-      <section className="workspace">
-        <header>
-          {!left && (
-            <button
-              title="Show sidebar"
-              className="icon"
-              onClick={() => setLeft(true)}
-            >
-              <PanelLeft />
-            </button>
-          )}
-          <div className="heading">
-            <span className="crumb">
-              {repo.name}
-              <ChevronRight />
-            </span>
-            <b className="truncate">
-              {view === "chat" ? chat?.title || "New chat" : modes[view]}
-            </b>
-          </div>
-          <button className="indexed" onClick={settings}>
-            <i />
-            Indexed
-          </button>
-          {view === "chat" && chat && (
-            <button
-              className="icon"
-              title="Export conversation"
-              onClick={() =>
-                download(
-                  "CodeMind-chat.md",
-                  chat.turns
-                    .map((t) => "## " + t.question + "\n\n" + answerText(t))
-                    .join("\n\n"),
-                )
-              }
-            >
-              <Download />
-            </button>
-          )}
-          <button
-            title="Toggle file explorer"
-            className={"icon " + (right ? "blueicon" : "")}
-            onClick={() => setRight(!right)}
-          >
-            <PanelRight />
-          </button>
-        </header>
-        <div className="flex min-h-0 grow">
-          <main>
-            <div className="scroll" ref={scroll}>
-              <div
-                className={"content " + (view === "chat" ? "" : "page")}
-                key={repo.id + view}
+      {opening ? (
+        <section className="workspace loading" role="status" aria-busy="true">
+          <LoaderCircle className="animate-spin" />
+          Opening {opening.name}…
+        </section>
+      ) : (
+        <section className="workspace">
+          <header>
+            {!left && (
+              <button
+                title="Show sidebar"
+                className="icon"
+                onClick={() => setLeft(true)}
               >
-                {view === "chat" && (
-                  <>
-                    {chat?.turns.map((t, i) => (
-                      <Turn
-                        key={chatId + i}
-                        {...{ turn: t, open, modal, copy, initials }}
-                      />
-                    ))}
-                    {!chat && !pending && (
-                      <div className="empty">
-                        {mark}
-                        <h1>Ask about {repo.name}</h1>
-                        <p>
-                          {mode === "groq"
-                            ? "Groq receives your question and selected repository context to generate an answer."
-                            : groq
-                              ? "Local search runs on the CodeMind server."
-                              : "Local search is active. Set GROQ_API_KEY and GROQ_MODEL in .env and restart to enable Groq."}
-                        </p>
-                        {[
-                          "Where is " +
-                            (data.symbols[0]?.symbol ||
-                              base(Object.keys(data.files)[0])) +
-                            " defined?",
-                          "How are errors handled?",
-                          "Which files contain tests?",
-                        ].map((x) => (
-                          <button
-                            key={x}
-                            onClick={() => {
-                              setQ(x);
-                              area.current.focus();
-                            }}
-                          >
-                            {x}
-                            <ArrowUp />
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                    {pending && (
-                      <>
-                        <div className="question">
-                          <div>{pending}</div>
-                        </div>
-                        <div className="row">
-                          <LoaderCircle className="animate-spin" />
-                          {mode === "groq"
-                            ? "Asking Groq…"
-                            : "Searching " + repo.name + "…"}
-                        </div>
-                      </>
-                    )}
-                  </>
-                )}
-                {view === "search" && <SearchView {...{ url, open, notify }} />}
-                {view === "graph" && <Graph {...{ data, open }} />}
-                {view === "docs" && <Docs {...{ repo, data, open }} />}
-              </div>
+                <PanelLeft />
+              </button>
+            )}
+            <div className="heading">
+              <span className="crumb">
+                {repo.name}
+                <ChevronRight />
+              </span>
+              <b className="truncate">
+                {view === "chat" ? chat?.title || "New chat" : modes[view]}
+              </b>
             </div>
-            {view === "chat" && (
-              <div className="composewrap">
-                <div className="composer" onClick={(e) => e.stopPropagation()}>
-                  {scope && (
-                    <button className="cite" onClick={() => focus("")}>
-                      {scope}
-                      <X />
-                    </button>
-                  )}
-                  <textarea
-                    ref={area}
-                    value={q}
-                    onChange={(e) => setQ(e.target.value)}
-                    maxLength={1600}
-                    rows={1}
-                    placeholder={
-                      mode === "groq"
-                        ? "Ask Groq about this codebase…"
-                        : "Search this codebase locally…"
-                    }
-                    onKeyDown={(e) => {
-                      if (
-                        e.key === "Enter" &&
-                        !e.shiftKey &&
-                        !e.nativeEvent.isComposing
-                      ) {
-                        e.preventDefault();
-                        send();
-                      }
-                    }}
-                  />
-                  <div className="row">
-                    <button
-                      className="context"
-                      onClick={() => modal({ type: "scope" })}
-                    >
-                      <AtSign />
-                      Add context
-                    </button>
-                    <span className="grow" />
-                    <div className="relative">
-                      <button
-                        className="context"
-                        onClick={() => toggle("mode")}
-                      >
-                        {mode === "groq" ? <Cloud /> : <Cpu />}
-                        {mode === "groq" ? "Groq" : "Local search"}
-                        <ChevronDown />
-                      </button>
-                      {menu === "mode" && (
-                        <div className="popover up">
-                          <button
-                            onClick={() => {
-                              setMode("local");
-                              popup("");
-                            }}
-                          >
-                            <Cpu />
-                            Local search
-                          </button>
-                          <button
-                            onClick={() => {
-                              popup("");
-                              modal({ type: "groq" });
-                            }}
-                          >
-                            <Cloud />
-                            Groq AI
-                          </button>
+            <button className="indexed" onClick={settings}>
+              <i />
+              Indexed
+            </button>
+            {view === "chat" && chat?.turns && (
+              <button
+                className="icon"
+                title="Export conversation"
+                onClick={() =>
+                  download(
+                    "CodeMind-chat.md",
+                    chat.turns
+                      .map((t) => "## " + t.question + "\n\n" + answerText(t))
+                      .join("\n\n"),
+                  )
+                }
+              >
+                <Download />
+              </button>
+            )}
+            <button
+              title="Toggle file explorer"
+              className={"icon " + (right ? "blueicon" : "")}
+              onClick={() => setRight(!right)}
+            >
+              <PanelRight />
+            </button>
+          </header>
+          <div className="flex min-h-0 grow">
+            <main>
+              <div className="scroll" ref={scroll}>
+                <div
+                  className={"content " + (view === "chat" ? "" : "page")}
+                  key={repo.id + view}
+                >
+                  {view === "chat" && (
+                    <>
+                      {missingChat && (
+                        <div role="status" className="row">
+                          {chatError ? (
+                            <>
+                              {chatError}{" "}
+                              <button
+                                className="secondary"
+                                onClick={() => setRetryChat((n) => n + 1)}
+                              >
+                                Retry
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <LoaderCircle className="animate-spin" /> Opening
+                              conversation…
+                            </>
+                          )}
                         </div>
                       )}
-                    </div>
-                    <button
-                      className="send"
-                      title="Send question"
-                      disabled={!!pending || !q.trim()}
-                      onClick={send}
-                    >
-                      <ArrowUp />
-                    </button>
-                  </div>
+                      {chat?.turns && (
+                        <Transcript
+                          key={chat.id}
+                          {...{ chat, open, modal, copy, initials }}
+                        />
+                      )}
+                      {!chat && !pending && (
+                        <div className="empty">
+                          {mark}
+                          <h1>Ask about {repo.name}</h1>
+                          <p>
+                            {mode === "groq"
+                              ? "Groq receives your question and selected repository context to generate an answer."
+                              : groq
+                                ? "Local search runs on the CodeMind server."
+                                : "Local search is active. Set GROQ_API_KEY and GROQ_MODEL in .env and restart to enable Groq."}
+                          </p>
+                          {[
+                            "Where is " +
+                              (data.symbols[0]?.symbol ||
+                                base(Object.keys(data.files)[0])) +
+                              " defined?",
+                            "How are errors handled?",
+                            "Which files contain tests?",
+                          ].map((x) => (
+                            <button
+                              key={x}
+                              onClick={() => {
+                                setQ(x);
+                                area.current.focus();
+                              }}
+                            >
+                              {x}
+                              <ArrowUp />
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                      {pending && (
+                        <>
+                          <div className="question">
+                            <div>{pending}</div>
+                          </div>
+                          <div className="row">
+                            <LoaderCircle className="animate-spin" />
+                            {mode === "groq"
+                              ? "Asking Groq…"
+                              : "Searching " + repo.name + "…"}
+                          </div>
+                        </>
+                      )}
+                    </>
+                  )}
+                  {view === "search" && (
+                    <SearchView {...{ url, open, notify }} />
+                  )}
+                  {view === "graph" && <Graph {...{ data, open }} />}
+                  {view === "docs" && <Docs {...{ repo, data, open }} />}
                 </div>
               </div>
+              {view === "chat" && (
+                <div className="composewrap">
+                  <div
+                    className="composer"
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    {scope && (
+                      <button className="cite" onClick={() => focus("")}>
+                        {scope}
+                        <X />
+                      </button>
+                    )}
+                    <textarea
+                      ref={area}
+                      value={q}
+                      onChange={(e) => setQ(e.target.value)}
+                      maxLength={1600}
+                      rows={1}
+                      placeholder={
+                        mode === "groq"
+                          ? "Ask Groq about this codebase…"
+                          : "Search this codebase locally…"
+                      }
+                      onKeyDown={(e) => {
+                        if (
+                          e.key === "Enter" &&
+                          !e.shiftKey &&
+                          !e.nativeEvent.isComposing
+                        ) {
+                          e.preventDefault();
+                          send();
+                        }
+                      }}
+                    />
+                    <div className="row">
+                      <button
+                        className="context"
+                        onClick={() => modal({ type: "scope" })}
+                      >
+                        <AtSign />
+                        Add context
+                      </button>
+                      <span className="grow" />
+                      <div className="relative">
+                        <button
+                          className="context"
+                          onClick={() => toggle("mode")}
+                        >
+                          {mode === "groq" ? <Cloud /> : <Cpu />}
+                          {mode === "groq" ? "Groq" : "Local search"}
+                          <ChevronDown />
+                        </button>
+                        {menu === "mode" && (
+                          <div className="popover up">
+                            <button
+                              onClick={() => {
+                                setMode("local");
+                                popup("");
+                              }}
+                            >
+                              <Cpu />
+                              Local search
+                            </button>
+                            <button
+                              onClick={() => {
+                                popup("");
+                                modal({ type: "groq" });
+                              }}
+                            >
+                              <Cloud />
+                              Groq AI
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        className="send"
+                        title="Send question"
+                        disabled={!!pending || !!missingChat || !q.trim()}
+                        onClick={send}
+                      >
+                        <ArrowUp />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </main>
+            {right && (
+              <>
+                <div
+                  className="curtain fileshade"
+                  onClick={() => setRight(false)}
+                />
+                <Explorer
+                  key={repo.id}
+                  files={data.files}
+                  open={open}
+                  active={activePaths}
+                  close={closeExplorer}
+                />
+              </>
             )}
-          </main>
-          {right && (
-            <>
-              <div
-                className="curtain fileshade"
-                onClick={() => setRight(false)}
-              />
-              <Explorer
-                key={repo.id}
-                files={data.files}
-                open={open}
-                active={chat?.turns.at(-1)?.sources.map((s) => s.path)}
-                close={() => setRight(false)}
-              />
-            </>
-          )}
-        </div>
-      </section>
+          </div>
+        </section>
+      )}
       {dialog?.type === "file" && (
         <Viewer
           file={dialog.file}
@@ -1451,6 +1750,7 @@ function App({ user, logout }) {
           <div className="form">
             {dialog.type === "settings" && (
               <>
+                <small>CodeMind · Sidebar v2</small>
                 <h3>
                   {repo.name} · {repo.kind}
                 </h3>
@@ -1487,9 +1787,9 @@ function App({ user, logout }) {
             <h3>Answer mode</h3>
             <p>
               Configured workspaces start new chats with Groq. Local search runs
-              on the CodeMind server. Groq sends your question, up to three previous
-              exchanges and selected code excerpts or a project summary to Groq
-              for generated answers.
+              on the CodeMind server. Groq sends your question, up to three
+              previous exchanges and selected code excerpts or a project summary
+              to Groq for generated answers.
             </p>
             {!groq && (
               <div className="notice">

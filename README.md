@@ -1,37 +1,52 @@
 # CodeMind — AI Codebase Intelligence Platform
 
-**[Deploy this edition to Vercel with Neon](DEPLOY.md)** · Includes the React build and a FastAPI entry point.
+Ask a question about a repository and follow the answer back to the code. CodeMind combines semantic search, keyword matching and optional Groq explanations in a React workspace. Each account has its own repositories, indexes and conversations.
 
-Ask a question about a repository, follow the answer to the source, and inspect the lines that support it. CodeMind combines semantic search, keyword matching, and optional AI explanations in a browser workspace. Each account has its own imported repositories and conversations.
+[Quick start](#quick-start) · [Demo](#try-orbit-store) · [Architecture](#how-it-works) · [Sidebar v2](#sidebar-v2) · [Configuration](#configuration) · [Deployment](#deploy-on-vercel-with-neon) · [API](#api-reference) · [Tests](#tests-and-evaluation)
 
-[Quick start](#quick-start) · [Try the demo](#try-the-demo) · [How it works](#how-it-works) · [Configuration](#configuration) · [API](#api) · [Evaluation](#evaluation) · [Deployment](#deployment) · [Troubleshooting](#limits-and-troubleshooting)
-
-> **Can a failed payment still create an order?**
+> **Can checkout save an order after a payment fails?**
 >
-> In the bundled Orbit Store example, [checkout](sample/src/api/checkout.ts) waits for [processPayment](sample/src/services/payment.ts) before calling [saveOrder](sample/src/db/orders.ts). A declined token makes the payment function throw, so checkout stops before saving the order. Open the linked files to verify the sequence.
+> In the included Orbit Store example, [checkout()](sample/src/api/checkout.ts) waits for [processPayment()](sample/src/services/payment.ts) before calling [saveOrder()](sample/src/db/orders.ts). A declined payment throws an error, so execution stops before the save. The [checkout test](sample/tests/checkout.test.ts) shows how to reproduce the failure.
 
-## What you can do
+## Features
 
-| Task | How CodeMind helps |
+| Task | How to do it |
 | --- | --- |
-| Explore an unfamiliar project | Import a public GitHub repository or a source ZIP, browse files, and inspect symbols. |
-| Find a specific implementation | Search by function name, error message, or a plain-English description. Restrict a question to one file. |
-| Understand a technology stack | Inspect dependency declarations and imports. Basic stack questions in Groq mode can produce a compact table with clickable citations. |
-| Follow dependencies | Use **Architecture** to browse incoming and outgoing imports. Local flow questions can show up to three direct calls from a matched symbol. |
-| Check an answer | Open numbered sources to inspect indexed excerpts. View code blocks and Markdown tables directly in chat. |
-| Revisit work | Refresh the index, reuse embeddings from unchanged files, and export a chat or a repository inventory as Markdown. |
+| Explore an unfamiliar project | Import a public GitHub repository or a source ZIP. Browse files and inspect the detected languages. |
+| Find an implementation | Search by symbol, error message or plain-English description. Open a result and choose **Ask about file** to narrow the scope. |
+| Identify the technology stack | Ask which technologies the project uses. Follow the sources to dependency manifests and imports. |
+| Trace dependencies | Open **Architecture** to inspect incoming and outgoing imports. Local search can also trace direct function calls. |
+| Verify an AI answer | Select a numbered citation to inspect the file, line range and indexed source excerpt. |
+| Continue work | Switch between repositories, reopen saved chats and export conversations or repository documentation as Markdown. |
+| Reindex changes | Choose **Settings → Refresh index**. CodeMind reuses embeddings for unchanged files. |
 
 ## Quick start
 
-Use **64-bit Python 3.12**. The full project includes the compiled React app in `web/dist` and a quantized embedding model in `model/`. With both present, you can start without Node.js, an API key, a separate vector server, or a GPU. The first dependency installation needs internet access.
+Use **Python 3.12** and **Git**. A fresh source checkout also needs Node.js and npm to build the frontend. Node.js 22 is a suitable choice. The local setup uses SQLite and the bundled CPU embedding model. You can try it without a Groq API key, a GPU or a separate vector database.
 
-Run commands from the project root, the directory containing [run.py](run.py) and [requirements.txt](requirements.txt).
+### 1. Get the project
 
-> **Upgrading?** Read [UPGRADE.md](UPGRADE.md) before moving an older shared database. If you downloaded only the answer-formatting patch, merge it into the full private-workspace project first.
+```bash
+git clone https://github.com/sayyed-anas/CodeMind.git
+cd CodeMind
+```
 
-### Windows
+If you already have the project, open the folder containing `run.py`, `requirements.txt`, `backend/` and `web/`.
 
-Double-click [start.cmd](start.cmd) to set up the virtual environment and start the server. For manual setup in PowerShell, run the following commands.
+### 2. Build the frontend
+
+```bash
+cd web
+npm ci
+npm run build
+cd ..
+```
+
+You can skip this step if your copy already includes an up-to-date `web/dist/index.html` and its assets. Repeat it after editing the frontend. The Python launcher serves the compiled files in `web/dist/`.
+
+### 3. Start FastAPI
+
+**Windows PowerShell**
 
 ```powershell
 py -3.12 -m venv .venv
@@ -39,7 +54,7 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe run.py
 ```
 
-### macOS or Linux
+**macOS or Linux**
 
 ```bash
 python3.12 -m venv .venv
@@ -47,159 +62,171 @@ python3.12 -m venv .venv
 .venv/bin/python run.py
 ```
 
-### Docker Compose
+Open [http://127.0.0.1:8000](http://127.0.0.1:8000) and select **Create account**. Choose a username of 3–32 characters and a password of 12–256 characters. Enter an invitation code if the host requires one.
 
-With Docker and Compose installed, run this command from the same directory.
+Use **Ctrl+C** to stop the server. On subsequent runs, repeat only the command that launches `run.py`.
 
-```bash
-docker compose up --build
-```
+<details>
+<summary>Other ways to run CodeMind</summary>
 
-The included [Compose file](compose.yaml) publishes port 8000 on the loopback interface and mounts the named volume `index` at `/app/data`. Run `docker compose down` to stop the service while keeping that volume.
+- **Windows launcher** · After building the frontend, double-click [start.cmd](start.cmd) to set up the Python environment and start the app.
+- **Frontend development** · Leave FastAPI on port 8000. In a second terminal, run `cd web` and `npm run dev`. Open the URL printed by Vite. Its development proxy forwards `/api` requests to FastAPI.
+- **Docker Compose** · Build the frontend first, then run `docker compose up --build` at the repository root. The [Compose configuration](compose.yaml) publishes port 8000 on localhost and stores SQLite data in the named volume `index`. Use `docker compose down` to stop it. To use PostgreSQL in Docker, also pass `DATABASE_URL` through the service environment.
 
-### Open the app
+</details>
 
-1. Visit [http://127.0.0.1:8000](http://127.0.0.1:8000).
-2. Choose **Create account**. Use a username of 3–32 characters and a password of 12–256 characters. Enter the invitation code if the host requires one.
-3. Open **orbit-store**, the example repository included with every new account.
-4. Stop a manually started server with **Ctrl+C**. On later runs, use the last startup command for your operating system.
+## Try Orbit Store
 
-## Try the demo
+Every new account includes **orbit-store**, a small TypeScript project with three example conversations. Start a **New chat** to run your own query.
 
-The three existing example conversations are written walkthroughs. Select **New chat** and **Local search** to run a fresh query against the bundled TypeScript project.
-
-| Try this question | What to inspect |
+| Question | Evidence to inspect |
 | --- | --- |
-| How does the checkout flow work? | [checkout.ts](sample/src/api/checkout.ts) calls cart validation, payment processing, and order storage in sequence. |
-| What rejects empty carts? | [cart.ts](sample/src/services/cart.ts) checks the item count before computing the total. |
-| Where are payments declined? | [payment.ts](sample/src/services/payment.ts) accepts only the simulated token `demo-approved`. |
-| Which test covers failed payments? | [checkout.test.ts](sample/tests/checkout.test.ts) contains the failure case. |
+| How does checkout work? | [Checkout sequence](sample/src/api/checkout.ts) |
+| Where does the app reject an empty cart? | [Cart validation](sample/src/services/cart.ts) |
+| Which token makes a payment succeed? | [Payment simulation](sample/src/services/payment.ts) |
+| Which test covers a declined payment? | [Checkout tests](sample/tests/checkout.test.ts) |
 
-Press **Ctrl+K** or **Cmd+K** to open **Code search**. Search for `validateCart`, open the result, then select **Ask about file**. Remove the file filter before asking a repository-wide question. **Ctrl+J** or **Cmd+J** opens a new chat.
+Use **Ctrl+K** or **Cmd+K** for code search and **Ctrl+J** or **Cmd+J** for a new chat.
 
-### Import your own code
+### Import your own repository
 
-1. Select **Import repository** and choose a public GitHub URL or a ZIP archive.
-2. For GitHub, enter a repository root URL such as `https://github.com/owner/repository`. Leave the branch blank to use the default branch. For private code, review a source-only ZIP before uploading it.
-3. Choose **Import and index**. Wait for indexing to finish, then select the repository in the sidebar.
-4. Ask *Which technologies are used in this project?* Expand **Sources** and check the manifests that support the answer.
-5. After changes, choose **Settings → Refresh index**. GitHub refreshes use the original branch. ZIP refreshes require an updated archive. Earlier answers keep their original source excerpts.
+1. Choose **Import repository** from the sidebar.
+2. Enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the default branch. For private code, upload a reviewed ZIP containing only files you have permission to share.
+3. Select **Import and index**. When indexing finishes, ask *Which technologies are used in this project?* Check the cited manifests and imports.
+4. After changing the source, use **Settings → Refresh index**. A GitHub refresh reads the original branch. A ZIP refresh needs a new archive. Earlier replies retain the excerpts used to answer them.
 
 ## How it works
 
-CodeMind uses retrieval-augmented generation (RAG) for AI answers. The application first finds evidence in the selected repository. When Groq is enabled and selected, it sends that evidence with the question to a language model.
+CodeMind uses retrieval-augmented generation (RAG) for Groq answers. It first retrieves evidence from the selected repository. You can inspect that evidence even when you use local search.
 
 ```mermaid
 flowchart TD
-    A["Public GitHub repository or ZIP"] --> B["Filter files and parse code"]
-    B --> C["Create source chunks and MiniLM embeddings"]
-    C --> D[("SQL repository snapshots")]
-    D --> E["Load the signed-in user's repository"]
-    F["Question and optional file filter"] --> E
+    A["GitHub or ZIP"] --> B["Filter files and parse symbols"]
+    B --> C["Create chunks and MiniLM embeddings"]
+    C --> D[("SQLite or PostgreSQL")]
+    D --> E["Load the account's repository revision"]
+    F["Question and optional file scope"] --> E
     E --> G{"Question type"}
-    G -->|Project overview| H["Inspect manifests, imports and README"]
-    G -->|Code question| I["Rank chunks with Qdrant, BM25 and identifiers"]
+    G -->|Code| H["Rank excerpts by meaning, keywords and identifiers"]
+    G -->|Overview| I["Inspect manifests, imports and project files"]
     H --> J{"Answer mode"}
     I --> J
-    J -->|Local| K["Excerpts, stack report or call trace"]
+    J -->|Local| K["Excerpts, project report or call trace"]
     J -->|Groq| L["Generate an explanation from evidence"]
-    K --> M["Answer with inspectable sources"]
+    K --> M["Answer with clickable sources"]
     L --> M
 ```
 
+### Technology stack
+
+| Layer | Technologies | Role |
+| --- | --- | --- |
+| Interface | React, Vite, Tailwind CSS, Lucide, React Markdown, remark-gfm | Chat, tables, citations, file explorer and dependency views |
+| API | Python, FastAPI, Uvicorn, Pydantic, HTTPX | Sessions, imports, validation and Groq requests |
+| Code analysis | Tree-sitter | Syntax-aware chunks for Python, Java, JavaScript, JSX, TypeScript and TSX |
+| Embeddings | all-MiniLM-L6-v2, ONNX Runtime, Tokenizers, NumPy | Normalized 384-dimensional vectors computed on the CPU |
+| Retrieval | In-memory Qdrant, BM25, identifier matching | Rank code by semantic similarity, matching terms, symbols and filenames |
+| Persistence | SQLAlchemy, SQLite or PostgreSQL via Psycopg | Accounts, sessions, compressed source snapshots, embeddings, overviews and chats |
+| Hosting | Vercel Services and Neon PostgreSQL | One public domain with separate frontend and backend builds |
+
 ### Indexing and retrieval
 
-1. **Read source as data.** The importer reads supported files in memory, skips common dependency and build directories, and rejects unsafe archive paths. It never executes the imported project.
-2. **Preserve source locations.** Tree-sitter identifies syntax boundaries in Python, Java, JavaScript, JSX, TypeScript, and TSX. Other accepted text files use line windows. Each chunk carries its file path, inclusive line range, and a symbol name when available.
-3. **Embed on the CPU.** The bundled `all-MiniLM-L6-v2` encoder processes the path, symbol, and code using ONNX Runtime. Masked mean pooling and normalization produce a 384-dimensional vector. Inputs longer than 256 tokens are truncated.
-4. **Retrieve relevant code.** Qdrant ranks vectors by cosine similarity. BM25 rewards matching terms, and identifier matching favors names in symbols and paths. A repeated-file penalty helps surface relevant evidence from more than one file.
-5. **Handle project-wide questions separately.** The overview module checks files such as `package.json`, `pyproject.toml`, and `requirements.txt` alongside imports and file extensions. This helps distinguish a declared dependency from evidence that it is actively used.
+- **Parsing** · The importer reads source as data and skips common dependency and build directories. Supported files without a syntax parser use line windows. Each chunk retains its path and line range.
+- **Embedding** · The encoder processes the path, symbol and source text together, with a 256-token input limit. The database stores the resulting vectors alongside the snapshot.
+- **Ranking** · CodeMind rebuilds an in-memory Qdrant index on demand. It combines cosine similarity with keyword and identifier scores. A repeated-file penalty helps surface related files.
+- **Project overview** · Stack questions use a separate analysis of manifests, imports and file types. For supported stack questions in Groq mode, CodeMind builds the table from detected evidence and asks Groq for a short introduction.
 
-The SQL database persists source snapshots and embeddings. CodeMind rebuilds a local, in-memory Qdrant index from these vectors on demand. A refresh only embeds chunks from new or changed files.
+Static analysis can miss dynamic imports and runtime branches. Check the cited lines and run the project’s own tests before relying on an explanation.
 
-### Choosing an answer mode
+## Sidebar v2
 
-| | Local search | Groq AI |
-| --- | --- | --- |
-| Best for | Finding exact code, checking symbols, or inspecting sensitive files on a trusted server | Explaining behavior, comparing modules, or summarizing retrieved evidence |
-| Output | Extracted code, related files, static call traces, or a project report | Generated Markdown with source references |
-| External model request | None | Question, up to three prior exchanges, and up to five retrieved excerpts or a project analysis with source locations |
-| Setup | Included | Requires both Groq settings below |
+Open **Settings** and look for **CodeMind · Sidebar v2** to verify the frontend version.
 
-Local search runs on the **machine hosting CodeMind**. If you use someone else's deployment, that server receives and stores the code you upload. A later Groq question in the same conversation can include earlier local exchanges. Keep sensitive work in a separate local-only chat.
+| When you switch | What CodeMind does |
+| --- | --- |
+| After the first workspace opens | Preloads up to two other repositories in the background. Hovering or focusing a menu item can also start a request. |
+| A cached entry is under 30 seconds old | Displays it without another repository request. |
+| A cached entry is 30 seconds to under 10 minutes old | Displays the cached view and checks for updates in the background. Changes from another device may briefly appear stale. |
+| The entry is missing or expired | Requests a compact overview with the newest conversation and titles of older chats. |
+| You switch again before loading finishes | Cancels or ignores the earlier selection so the last click wins. |
 
-**Reading citations.** Select a numbered badge to inspect the indexed passage. For basic stack questions, the application builds the table from detected dependencies and lets Groq supply a short introduction. Valid source numbers link to known excerpts, but a model can still misinterpret the code. Static call traces show source order and cannot prove which branches run.
+The signed-in tab keeps up to six recent workspaces in memory. Reloading or signing out clears that cache. The server stores repository overviews separately in `cm_repo_views`, so an ordinary switch can skip loading the full source and embeddings. Opening a repository created before this update builds its overview once.
+
+Long conversations initially show the latest three exchanges. **Show earlier messages** reveals up to ten more at a time. Markdown export includes the complete conversation. For repositories with more than 120 files, top-level folders start collapsed.
 
 ## Configuration
 
-Copy [.env.example](.env.example) to `.env` beside `run.py` if you do not already have one. Keep it out of version control. Restart the server after editing it.
+For local development, copy [.env.example](.env.example) to `.env` beside `run.py` if you do not already have one. Restart the server after changing it. Keep secrets out of Git and frontend variables.
 
 ```dotenv
 GROQ_API_KEY=
 GROQ_MODEL=
+DATABASE_URL=
 REGISTRATION_CODE=
 PUBLIC_ORIGIN=
 COOKIE_SECURE=0
 ```
 
-| Setting | What to enter |
+| Variable | Behavior |
 | --- | --- |
-| `GROQ_API_KEY` | A server-side key from the [Groq Console](https://console.groq.com/keys). Never expose it through a frontend variable. |
-| `GROQ_MODEL` | A chat model ID available to your Groq account. When both Groq values are present, new chats default to Groq for all accounts. |
-| `REGISTRATION_CODE` | A long, private invitation code for new accounts. Leaving it blank permits open registration. |
-| `PUBLIC_ORIGIN` | For hosted use, the exact browser-facing origin, such as `https://code.example.com`, without a trailing slash. Leave blank for ordinary local use. |
-| `COOKIE_SECURE` | Set to `1` for an HTTPS deployment. Leave at `0` for local HTTP. |
-| `DATABASE_URL` | Optional SQLAlchemy connection URL. The default database is `data/codemind.db`. |
-| `HOST` and `PORT` | The Python launcher defaults to `127.0.0.1` and `8000`. Set these in the shell or hosting platform before starting the process. |
+| `GROQ_API_KEY` | Server-side key from the [Groq Console](https://console.groq.com/keys). |
+| `GROQ_MODEL` | A chat model ID enabled for your Groq account. When both Groq values are set, new chats default to Groq. |
+| `DATABASE_URL` | Leave blank for local SQLite at `data/codemind.db`. The Vercel entry point requires PostgreSQL. |
+| `REGISTRATION_CODE` | Optional invitation code for new users. Registration is open when empty. Set a private code before sharing a hosted instance. |
+| `PUBLIC_ORIGIN` | Optional exact browser origin, including scheme and port if applicable. Leave blank for the standard same-origin setup. |
+| `COOKIE_SECURE` | Leave at `0` for local HTTP. The Vercel entry point enables secure cookies automatically. |
+| `HOST`, `PORT` | Set in the shell before running `run.py` to override `127.0.0.1` and `8000`. |
 
-### Optional PostgreSQL storage
+### Local search, Groq and privacy
 
-For the Python setup, activate the virtual environment with `.\.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate` in Bash. Then install the PostgreSQL driver.
+**Local search** runs on the machine hosting CodeMind. It returns matching excerpts, project reports or static call traces without sending a generation request to Groq. On a hosted instance, the application server still receives and stores uploaded code.
 
-```bash
-python -m pip install "psycopg[binary]"
-```
+**Groq** receives the question, up to three earlier exchanges and relevant evidence. A typical code question includes up to five retrieved excerpts. For a project overview, the server can send the detected stack and source locations. A later Groq request can include earlier local replies in the same chat. Use a separate local-only conversation for sensitive work.
 
-Add the connection URL to `.env` using the SQLAlchemy driver prefix below. Replace the placeholders with your database credentials and follow your provider's TLS requirements.
+CodeMind scopes repositories, chats, jobs and cached indexes to each signed-in account. Passwords use salted scrypt hashes. Sessions use a 12-hour HttpOnly cookie and a session-specific request header. The database and configured Groq quota are shared across accounts. Anyone with direct database access can read stored source and conversations.
 
-```dotenv
-DATABASE_URL=postgresql+psycopg://USER:PASSWORD@HOST:5432/DBNAME
-```
+Review archives for credentials before uploading. To check isolation, import a project as one account, then sign in with a second account in a private browser window. The second account should see only its own repositories and chats.
 
-CodeMind initializes its tables at startup. Switching databases does **not** copy existing users, repositories, or chats. The PostgreSQL driver is included in this edition. For Docker, pass `DATABASE_URL` through the Compose service environment. PostgreSQL stores the snapshots in this version. Vector retrieval still uses local Qdrant.
+## Deploy on Vercel with Neon
 
-## Account isolation and privacy
+The root [vercel.json](vercel.json) defines two services in one project. The browser requests relative `/api/...` URLs on the same domain. This layout needs no private service binding.
 
-- Usernames are case-insensitive. Passwords are salted and hashed with scrypt. Sessions use a 12-hour HttpOnly cookie and a session-specific request header.
-- Repository queries, chats, import status, and cached indexes are scoped to the signed-in account. Two users can import the same public repository independently.
-- The server and database are shared. Administrators with storage access can read the saved source and conversations. New accounts share the server's Groq quota.
-- Before inviting others, enable HTTPS, restrict registration, configure request limits, and protect backups. There is no self-service password reset or per-user model spending limit.
-- Inspect archives for credentials and proprietary content before upload. Filename filters can miss secrets embedded in ordinary source files.
+| Service | Root | Public route | Build or entry point |
+| --- | --- | --- | --- |
+| `app` | `.` | `/api/(.*)` | [app.py](app.py) exports FastAPI. The Python function excludes `web/**`. |
+| `web` | `web` | `/(.*)` after the API rule | Vite runs `npm run build -- --outDir dist-vercel` and serves `web/dist-vercel/`. |
 
-**Check isolation yourself.** Import a repository as account A. In a private browser window, create account B and verify that A's import and chat are absent. Return to A and confirm they are still visible. Two tabs in the same browser profile share a login.
+1. In the [Neon Console](https://console.neon.tech/), select the intended project, branch, database and role. Copy the full PostgreSQL URI from **Connect**, including its TLS parameters.
+2. Import the GitHub repository into Vercel from the repository root. Keep the service configuration in `vercel.json`. The API rewrite must precede the frontend catch-all.
+3. Set `DATABASE_URL` for the FastAPI service. Add `REGISTRATION_CODE` to restrict signup and both Groq values to enable AI answers. Use separate database credentials for previews if previews should not access production data.
+4. Deploy the commit containing the backend, model files, sample project, frontend source and lockfile. Let Vite generate its deployment assets. Keep `.env`, local databases, `node_modules/` and generated build directories out of new commits.
+5. Open `/api/health` on the deployed domain. Expect `{"ok":true,"database":"postgresql"}`. Sign in, check **Settings** for Sidebar v2, import a small ZIP and confirm the saved chat is still available after signing back in.
 
-## API
+The backend accepts `postgresql://` and `postgresql+psycopg://` URIs. It creates missing tables and indexes at startup, so the database role needs permission to create them. To check connectivity locally, put the URI in your ignored `.env` file and run `python check_database.py` from the activated environment. The script runs a read-only query. Changing the URI does not migrate existing SQLite accounts or repositories.
 
-With the app running, inspect the [OpenAPI schema](http://127.0.0.1:8000/openapi.json). The browser client handles session credentials automatically. A custom client must retain the `cm_session` cookie and send the current user's `csrf` value in the `X-CM-Session` header for protected workspace requests, including reads.
+See [Vercel Services](https://vercel.com/docs/services) and [Neon connection examples](https://neon.com/docs/connect/connect-from-any-app) for provider setup.
 
-| Method | Path | Purpose |
+## API reference
+
+The [local OpenAPI schema](http://127.0.0.1:8000/openapi.json) describes request and response types. The browser handles authentication automatically. For a custom client, keep the `cm_session` cookie and send the current session’s `csrf` value in the `X-CM-Session` header on protected requests, including reads.
+
+| Method | Endpoint | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | Check database connectivity and the active SQL dialect. |
-| GET | `/api/auth/session` | Read the current session and whether registration requires an invitation. |
-| POST | `/api/auth/register`, `/api/auth/login`, `/api/auth/logout` | Create an account, sign in, or end the session. |
-| GET | `/api/repos` | List the current account's repositories and Groq availability. |
-| POST | `/api/import` | Submit multipart form data with `url` and optional `branch`, or an `archive` file. Add `target` for a refresh. |
-| GET | `/api/jobs/{job}` | Local launcher only. Poll until the import returns a repository ID or an error. |
-| GET | `/api/repos/{repo}` | Read repository metadata, symbols, import edges, and chats. |
-| GET | `/api/repos/{repo}/file?path=...` | Read an indexed source file. |
-| POST | `/api/repos/{repo}/search` | Return up to 12 ranked chunks. |
-| POST | `/api/repos/{repo}/ask` | Ask a question and return the updated conversation. |
-| DELETE | `/api/repos/{repo}/chats/{cid}` | Delete a conversation. |
+| GET | `/api/health` | Check database connectivity and SQL dialect. |
+| GET | `/api/auth/session` | Check the current user and invitation requirement. |
+| POST | `/api/auth/register`, `/api/auth/login`, `/api/auth/logout` | Create an account, start a session or sign out. |
+| GET | `/api/repos` | List the account’s repositories, Groq availability and upload limit. |
+| POST | `/api/import` | Send multipart `url` and optional `branch`, or an `archive` file. Add `target` to refresh an existing repository. |
+| GET | `/api/jobs/{job}` | Poll a local import job. Vercel imports finish in the original request. |
+| GET | `/api/repos/{repo}?compact=true` | Load the overview, latest chat and older titles. Omit the query parameter for the full history. |
+| GET | `/api/repos/{repo}/chats/{cid}` | Load one complete conversation. |
+| GET | `/api/repos/{repo}/file?path=...` | Read one indexed source file. |
+| POST | `/api/repos/{repo}/search` | Return up to 12 ranked source chunks. |
+| POST | `/api/repos/{repo}/ask` | Ask a question and return the updated chat. |
+| DELETE | `/api/repos/{repo}/chats/{cid}` | Delete one conversation. |
 | DELETE | `/api/repos/{repo}` | Remove an imported repository and its conversations. |
 
-### Example request
-
-After signing in, send this JSON body to `POST /api/repos/demo/ask` with the session credentials described above.
+For example, send this body to `POST /api/repos/demo/ask` after signing in.
 
 ```json
 {
@@ -209,40 +236,11 @@ After signing in, send this JSON body to `POST /api/repos/demo/ask` with the ses
 }
 ```
 
-The response contains the chat ID and a `turns` array. Read the last turn's `answer` and `sources`. For a follow-up, send the returned ID in the optional `chat` field. Omit `scope` to search the entire repository. The maximum question length is 1,600 characters.
+Read the latest entry in `turns` for the answer and sources. For a follow-up, pass the returned conversation ID as `chat`. Omit `scope` to search the whole repository. Questions can contain up to 1,600 characters.
 
-## Development
+## Tests and evaluation
 
-The backend uses FastAPI, Uvicorn, Pydantic, SQLAlchemy, and HTTPX. The frontend uses React, Vite, Tailwind CSS, Lucide, React Markdown, and the GitHub Flavored Markdown plugin.
-
-Keep the Python server running on port 8000. In a second terminal, use Node.js 22 or later to work on the frontend.
-
-```bash
-cd web
-npm ci
-npm run dev
-```
-
-Open the URL printed by Vite. Its development proxy forwards `/api` requests to the Python server. Run `npm run build` from `web/` to regenerate `web/dist` and restart FastAPI to serve the updated build.
-
-### Where to make changes
-
-| File | Responsibility |
-| --- | --- |
-| [backend/main.py](backend/main.py) | HTTP routes, import jobs, question handling, and Groq calls |
-| [backend/auth.py](backend/auth.py) | Registration, login, session validation, and throttling |
-| [backend/ingest.py](backend/ingest.py) | GitHub downloads, ZIP filtering, syntax parsing, and import edges |
-| [backend/search.py](backend/search.py) | Embeddings, hybrid ranking, local excerpts, and call traces |
-| [backend/overview.py](backend/overview.py) | Language, dependency, and project overview evidence |
-| [backend/answers.py](backend/answers.py) | Groq instructions, stack tables, and cleanup of older citation formats |
-| [backend/store.py](backend/store.py) | Account-scoped SQL records, compressed snapshots, and index caching |
-| [web/src/app.jsx](web/src/app.jsx) | Workspace, search, source viewer, architecture view, and exports |
-| [web/src/Access.jsx](web/src/Access.jsx) | Sign-in, registration, and session changes |
-| [web/src/Answer.jsx](web/src/Answer.jsx) | Markdown tables and clickable source references |
-
-## Evaluation
-
-Run these commands from the project root with the app’s virtual environment activated. If PowerShell blocks activation, replace `python` in each command with `.\.venv\Scripts\python.exe`.
+Activate the Python environment, then run the following commands from the project root.
 
 ```bash
 python -m pip install pytest
@@ -250,60 +248,50 @@ python -m pytest -q
 python evaluate.py
 ```
 
-| Check | Result on the bundled version | Scope |
+| Check | Observed result | What it measures |
 | --- | --- | --- |
-| [Automated tests](tests/) | 29 passed | Includes workspace isolation, imports, refreshes, search, stack detection, citation cleanup, and mocked Groq responses |
-| Top-1 file retrieval | 12 of 12 | The first returned chunk came from the expected file. |
-| Top-3 file retrieval | 12 of 12 | At least one of the first three chunks came from the expected file. |
+| [Automated tests](tests/) | 32 passed | Imports, account isolation, repository refresh, compact responses, retrieval, citations and mocked Groq behavior |
+| [Top-1 retrieval](evaluate.py) | 12/12 | The first result came from the expected file. |
+| [Top-3 retrieval](evaluate.py) | 12/12 | The expected file appeared among the first three results. |
 
-The [retrieval benchmark](evaluate.py) runs the real local encoder on the 13-file Orbit Store sample. Each of the 12 questions has one expected file. These results describe retrieval on that small example only. They do not measure generated-answer correctness, latency, or performance on unfamiliar repositories. See the [per-question output](docs/benchmark.txt) to inspect the returned paths.
+The retrieval evaluation uses the bundled encoder and 12 fixed questions about Orbit Store. It measures file selection on this small sample. Generated-answer quality and performance on other repositories need separate evaluation.
 
-To evaluate your own changes, keep a separate set of questions and expected files from another repository. Include questions with similar function names in different modules and questions whose answers are missing from the code.
+**Sidebar performance check.** In a local Chromium test with 300 additional files and a 35-exchange conversation per repository, the median repeat switch took about 23 ms with Sidebar v2 and 104 ms with the earlier build. The test measured the time from clicking a repository to the requested content appearing in the page. It used the final four of six alternating switches after visiting both repositories. The earlier build issued six requests during those switches. Sidebar v2 issued zero during switching after two background requests. These local observations vary with the device, workload and cache state.
 
-## Deployment
-
-### Local and Docker servers
-
-For a local or Docker deployment, run one long-lived Python process. FastAPI serves both the built frontend and the API, so the browser can use one origin. The [Dockerfile](Dockerfile) launches `python run.py` on `0.0.0.0` and reads the hosting platform's `PORT` setting.
-
-1. Include `web/dist/`, `model/`, and `sample/` in the build. Exclude `.env`, database files, and user uploads.
-2. For SQLite, mount persistent storage writable by the container user at `/app/data`. Alternatively, configure [PostgreSQL](#optional-postgresql-storage).
-3. Set the public HTTPS origin, secure cookies, registration code, and optional Groq secrets on the server.
-4. Start a single instance with one Uvicorn worker. Import status lives in process memory. Restart any import interrupted by a shutdown.
-5. Check registration, an import, a cited answer, and account separation. Restart the service and confirm that the imported repository and chat remain available.
-
-### Vercel and Neon
-
-Use the [Vercel setup guide](DEPLOY.md) for the single-project deployment. The root [app.py](app.py) exports the FastAPI application over HTTPS, serving the bundled React build and the API. This entry point requires PostgreSQL and automatically accepts Neon's standard connection URI. Local development with `python run.py` still supports SQLite.
-
-On Vercel, the import endpoint processes a small repository during the request and returns a repository ID directly. The client does not poll a process-local job on another function instance. ZIP uploads are capped at 4 MiB to allow for request overhead. Prefer small repositories. Timeouts interrupt imports and the app does not retry them in the background. On the local launcher the original background job API and 15 MiB upload cap remain in place.
+To check your own instance, open the browser’s Network panel and filter for `compact=true`. Visit two repositories, let both load, then switch back and forth within 30 seconds. A fresh cache hit should display the workspace without another overview request.
 
 ## Limits and troubleshooting
 
-| Import limit | Maximum |
+| Import constraint | Limit |
 | --- | --- |
-| Compressed ZIP | 4 MiB for direct Vercel uploads, 15 MiB for local uploads and server-fetched GitHub archives |
+| Direct ZIP upload | 4 MiB on Vercel, 15 MiB locally |
+| GitHub archive fetched by the server | 15 MiB |
 | Archive entries | 10,000 |
-| Accepted source files | 350 |
-| Total accepted source | 2 MiB |
-| Single file | 128 KiB, larger files are skipped |
-| Indexed chunks | 2,000 |
+| Accepted source | 350 files and 2 MiB total |
+| Individual file | Files larger than 128 KiB are skipped |
+| Indexed chunks | 2,000 per repository |
 
-For larger repositories, upload one module at a time. Include relevant manifests, source files, and tests. Omit dependencies and generated assets. The architecture view resolves common local imports and can miss dynamic imports, aliases, and re-exports.
+For large projects, import a smaller module with its manifests and tests. Local imports run in a background job held by one Python process. Vercel completes indexing during the upload request. If a request times out, check the repository list before retrying with fewer files.
 
 | Symptom | What to check |
 | --- | --- |
-| Port 8000 is busy | In PowerShell, set `$env:PORT="8001"` before running the Python launcher, then open port 8001. |
-| The API responds but the homepage returns 404 | Confirm that `web/dist/index.html` exists. If missing, build the frontend and restart the server. |
-| Groq is unavailable or returns an error | Check both Groq settings, model access, network connectivity, and quota. Restart after changing settings. Select Local search to continue without Groq. |
-| Sign-in returns an origin error | Match `PUBLIC_ORIGIN` to the browser's exact scheme, hostname, and port. Avoid switching between `localhost` and `127.0.0.1` during a session. |
-| GitHub import fails | Use a public repository root URL, check the branch, or upload a smaller ZIP. |
-| A stack answer misses a dependency | Clear the file filter, include the relevant manifests and imports, then refresh the index. |
-| The chat still shows raw table characters | Check that the updated backend and compiled frontend are both installed. Restart the server and hard-refresh the page. |
+| Old sidebar or missing homepage locally | Rebuild with `npm ci` and `npm run build` inside `web/`. Restart FastAPI and hard-refresh the browser. |
+| Vercel reports a missing CSS file under `web/dist` | Check that the Vite service builds to `dist-vercel`, its output directory matches and the Python function excludes `web/**`. |
+| Slow first visit | The server or database may be waking up. Older repositories also need a one-time overview. Use the Network panel to distinguish a slow request from a slow render. |
+| `No module named 'psycopg'` | Install `requirements.txt` with the same virtual environment’s Python executable that starts CodeMind. The driver is included. |
+| Groq is unavailable | Check the server’s API key, model ID, network and quota. Restart or redeploy after editing environment variables. |
+| Sign-in returns an origin error | Check the exact scheme, hostname and port in `PUBLIC_ORIGIN`. Use one hostname consistently throughout the session. |
+| An answer misses dependencies | Clear any file scope, include the relevant manifests and refresh the index. |
 
-## Further reading and attribution
+## Source guide
 
-- [Project walkthrough](docs/WALKTHROUGH.md) explains the demo and engineering decisions.
-- [Upgrade guide](UPGRADE.md) covers moving from the earlier shared workspace and assigning legacy repositories.
-- [Model attribution](model/README.md) and the [Apache 2.0 model license](model/LICENSE.txt) cover the bundled MiniLM encoder.
-- [Frontend dependency notices](web/THIRD_PARTY_NOTICES.txt) list third-party packages and their licenses. Keep these notices with redistributed copies.
+| Files | Responsibility |
+| --- | --- |
+| [main.py](backend/main.py) · [auth.py](backend/auth.py) | API routes, import jobs, sessions and access checks |
+| [ingest.py](backend/ingest.py) · [search.py](backend/search.py) | File filtering, parsing, embeddings, hybrid ranking and call tracing |
+| [overview.py](backend/overview.py) · [answers.py](backend/answers.py) | Stack detection, answer formatting and source references |
+| [store.py](backend/store.py) | SQL persistence, compact repository views and cached indexes |
+| [app.jsx](web/src/app.jsx) · [Access.jsx](web/src/Access.jsx) · [Answer.jsx](web/src/Answer.jsx) | Sidebar, workspace, authentication, Markdown and clickable citations |
+| [test_repository_switch.py](tests/test_repository_switch.py) | Overview compatibility, refresh behavior and account isolation |
+
+For older shared databases, review the [upgrade guide](UPGRADE.md) before assigning legacy repositories. The bundled encoder has its own [model attribution](model/README.md) and [Apache 2.0 license](model/LICENSE.txt). See the [frontend notices](web/THIRD_PARTY_NOTICES.txt) for third-party dependencies.

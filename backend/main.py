@@ -113,22 +113,31 @@ def list_repos(owner: Owner):
 
 
 @app.get("/api/repos/{repo}")
-def details(owner: Owner, repo: str):
+def details(owner: Owner, repo: str, compact: bool = False):
+    if compact:
+        try:
+            result = store.workspace(owner, repo)
+        except KeyError:
+            raise HTTPException(409, "Repository changed. Reload and try again.")
+        if result is None:
+            raise HTTPException(404, "Repository not found.")
+        if result["chats"]:
+            result["chats"][0] = answers.present(result["chats"][0])
+        return result
+    # Preserve the existing full response for older clients and API users.
     rev, d = snapshot(owner, repo)
     return dict(
-        revision=rev,
-        files={p: len(s.encode()) for p, s in d["files"].items()},
-        symbols=[
-            {k: c[k] for k in ("path", "start", "end", "symbol")}
-            for c in d["chunks"]
-            if c["symbol"]
-        ],
-        edges=d["edges"],
-        chunks=len(d["chunks"]),
-        reused=d["reused"],
-        embedded=d["embedded"],
+        revision=rev, **store.overview_data(d),
         chats=[answers.present(c) for c in store.chats(owner, repo)],
     )
+
+
+@app.get("/api/repos/{repo}/chats/{cid}")
+def read_chat(owner: Owner, repo: str, cid: str):
+    chat = store.chat_by_id(owner, repo, cid)
+    if chat is None:
+        raise HTTPException(404, "Conversation not found.")
+    return answers.present(chat)
 
 
 @app.get("/api/repos/{repo}/file")
@@ -347,7 +356,7 @@ def ask(owner: Owner, repo: str, query: Query):
     rev, d = snapshot(owner, repo)
     if not query.question.strip() or query.scope and query.scope not in d["files"]:
         raise HTTPException(400, "Check the question and selected file.")
-    chat = next((c for c in store.chats(owner, repo) if c["id"] == query.chat), None)
+    chat = store.chat_by_id(owner, repo, query.chat)
     if query.chat is not None and not chat:
         raise HTTPException(404, "Conversation not found.")
     if not chat:

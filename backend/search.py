@@ -7,11 +7,6 @@ from functools import lru_cache
 from pathlib import Path
 
 
-import numpy as np
-import onnxruntime as ort
-from qdrant_client import QdrantClient, models
-from tokenizers import Tokenizer
-
 from .ingest import chunks, imports
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,6 +38,9 @@ def words(s):
 
 @lru_cache(1)
 def model():
+    import onnxruntime as ort
+    from tokenizers import Tokenizer
+
     t = Tokenizer.from_file(str(ROOT / "model/tokenizer.json"))
     t.enable_padding()
     t.enable_truncation(max_length=256)
@@ -57,6 +55,8 @@ def model():
 
 
 def encode(texts):
+    import numpy as np
+
     t, runtime = model()
     batches = t.encode_batch(texts)
     inputs = {
@@ -106,6 +106,8 @@ def build(files, old=None, progress=lambda *_: None):
 
 class Index:
     def __init__(self, data):
+        from qdrant_client import QdrantClient, models
+
         self.items = data["chunks"]
         self.q = QdrantClient(":memory:")
         self.q.create_collection(
