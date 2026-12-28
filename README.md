@@ -2,7 +2,7 @@
 
 Ask a question about a repository and follow the answer back to the code. CodeMind combines semantic search, keyword matching and optional Groq explanations in a React workspace. Each account has its own repositories, indexes and conversations.
 
-[Quick start](#quick-start) · [Demo](#try-orbit-store) · [Architecture](#how-it-works) · [Sidebar v2](#sidebar-v2) · [Configuration](#configuration) · [Deployment](#deploy-on-vercel-with-neon) · [API](#api-reference) · [Tests](#tests-and-evaluation)
+**[Open CodeMind](https://codemind-rho-nine.vercel.app/)** · [Quick start](#quick-start) · [Try the demo](#try-orbit-store) · [Import progress](#import-progress) · [Architecture](#how-it-works) · [Sidebar v2](#sidebar-v2) · [Configuration](#configuration) · [Deployment](#deploy-on-vercel-with-neon) · [API](#api-reference) · [Tests](#tests-and-evaluation)
 
 > **Can checkout save an order after a payment fails?**
 >
@@ -13,6 +13,7 @@ Ask a question about a repository and follow the answer back to the code. CodeMi
 | Task | How to do it |
 | --- | --- |
 | Explore an unfamiliar project | Import a public GitHub repository or a source ZIP. Browse files and inspect the detected languages. |
+| Track an import | Follow the current stage, percentage and elapsed time while CodeMind reads files, creates embeddings and saves the index. |
 | Find an implementation | Search by symbol, error message or plain-English description. Open a result and choose **Ask about file** to narrow the scope. |
 | Identify the technology stack | Ask which technologies the project uses. Follow the sources to dependency manifests and imports. |
 | Trace dependencies | Open **Architecture** to inspect incoming and outgoing imports. Local search can also trace direct function calls. |
@@ -92,8 +93,30 @@ Use **Ctrl+K** or **Cmd+K** for code search and **Ctrl+J** or **Cmd+J** for a ne
 
 1. Choose **Import repository** from the sidebar.
 2. Enter a public repository URL such as `https://github.com/owner/repository`. Leave the branch blank to use the default branch. For private code, upload a reviewed ZIP containing only files you have permission to share.
-3. Select **Import and index**. When indexing finishes, ask *Which technologies are used in this project?* Check the cited manifests and imports.
+3. Select **Import and index** and keep the dialog open. When the repository opens, ask *Which technologies are used in this project?* Check the cited manifests and imports.
 4. After changing the source, use **Settings → Refresh index**. A GitHub refresh reads the original branch. A ZIP refresh needs a new archive. Earlier replies retain the excerpts used to answer them.
+
+## Import progress
+
+The import dialog shows elapsed time as soon as you submit a repository. Once the server reports a checkpoint, the bar and button show a percentage. These percentages describe indexing stages. Elapsed time depends on the amount of code in each batch.
+
+| Progress | What CodeMind is doing |
+| --- | --- |
+| Starting | Sending the form or uploading the ZIP. |
+| 5% | Downloading the GitHub archive or reading the uploaded ZIP. |
+| 12% | Parsing supported files and identifying symbols. |
+| 15–94% | Computing embeddings in batches. A refresh can skip this stage if every file is unchanged. |
+| 96% | Saving the repository snapshot and overview. |
+| 100% | The index is saved. CodeMind opens the repository. |
+
+On Vercel, one request handles the import. The browser checks the latest progress about once a second through a separate request. One FastAPI instance can save a checkpoint in Neon PostgreSQL and another can read it for the browser. Short imports may finish between checks, so you may see only some of the stages.
+
+| Environment | How the import runs | Where progress lives |
+| --- | --- | --- |
+| Local launcher or Docker | FastAPI queues a background job and returns its ID. Run a single worker so status requests reach that process. | Process memory |
+| Vercel | The browser supplies a progress ID. The original request stays open until indexing finishes. | PostgreSQL in `cm_import_status`, scoped to the signed-in account and job |
+
+Progress records expire one hour after their last update. The next tracked import removes expired records. Saved repositories and conversations remain available. A status check only reads progress. If an import times out, check the repository list before retrying.
 
 ## How it works
 
@@ -126,7 +149,7 @@ flowchart TD
 | Code analysis | Tree-sitter | Syntax-aware chunks for Python, Java, JavaScript, JSX, TypeScript and TSX |
 | Embeddings | all-MiniLM-L6-v2, ONNX Runtime, Tokenizers, NumPy | Normalized 384-dimensional vectors computed on the CPU |
 | Retrieval | In-memory Qdrant, BM25, identifier matching | Rank code by semantic similarity, matching terms, symbols and filenames |
-| Persistence | SQLAlchemy, SQLite or PostgreSQL via Psycopg | Accounts, sessions, compressed source snapshots, embeddings, overviews and chats |
+| Persistence | SQLAlchemy, SQLite or PostgreSQL via Psycopg | Accounts, sessions, source snapshots, embeddings, overviews, chats and shared import status |
 | Hosting | Vercel Services and Neon PostgreSQL | One public domain with separate frontend and backend builds |
 
 ### Indexing and retrieval
@@ -200,9 +223,27 @@ The root [vercel.json](vercel.json) defines two services in one project. The bro
 2. Import the GitHub repository into Vercel from the repository root. Keep the service configuration in `vercel.json`. The API rewrite must precede the frontend catch-all.
 3. Set `DATABASE_URL` for the FastAPI service. Add `REGISTRATION_CODE` to restrict signup and both Groq values to enable AI answers. Use separate database credentials for previews if previews should not access production data.
 4. Deploy the commit containing the backend, model files, sample project, frontend source and lockfile. Let Vite generate its deployment assets. Keep `.env`, local databases, `node_modules/` and generated build directories out of new commits.
-5. Open `/api/health` on the deployed domain. Expect `{"ok":true,"database":"postgresql"}`. Sign in, check **Settings** for Sidebar v2, import a small ZIP and confirm the saved chat is still available after signing back in.
+5. Verify both services using the checks below.
 
-The backend accepts `postgresql://` and `postgresql+psycopg://` URIs. It creates missing tables and indexes at startup, so the database role needs permission to create them. To check connectivity locally, put the URI in your ignored `.env` file and run `python check_database.py` from the activated environment. The script runs a read-only query. Changing the URI does not migrate existing SQLite accounts or repositories.
+### Verify a deployment
+
+Open `/api/health` on your deployment or check the [hosted instance](https://codemind-rho-nine.vercel.app/api/health). A Vercel deployment with Progress v2 returns the following JSON.
+
+```json
+{
+  "ok": true,
+  "database": "postgresql",
+  "import_progress": "shared-v2"
+}
+```
+
+The health check confirms database connectivity and the backend’s progress mode. The local launcher returns `"import_progress": "local"` even if it uses PostgreSQL.
+
+To check the browser, sign in, open **Settings** and look for **CodeMind · Sidebar v2**. Import a repository that takes several seconds to index. In **DevTools → Network**, filter for `jobs/`. You should see status requests while the import is running. After the repository opens, ask a question and sign back in to verify that the chat was saved.
+
+For an existing deployment, Progress v2 uses the current `DATABASE_URL`. It creates the `cm_import_status` table and `cm_import_expiry` index automatically. You can keep existing repositories and their indexes.
+
+The backend accepts `postgresql://` and `postgresql+psycopg://` URIs. The database role needs permission to create missing tables and indexes at startup. To check connectivity locally, put the URI in your ignored `.env` file and run `python check_database.py` from the activated environment. The script runs a read-only query. Changing the URI does not migrate existing SQLite accounts or repositories.
 
 See [Vercel Services](https://vercel.com/docs/services) and [Neon connection examples](https://neon.com/docs/connect/connect-from-any-app) for provider setup.
 
@@ -212,12 +253,12 @@ The [local OpenAPI schema](http://127.0.0.1:8000/openapi.json) describes request
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| GET | `/api/health` | Check database connectivity and SQL dialect. |
+| GET | `/api/health` | Check database connectivity, SQL dialect and import progress mode. |
 | GET | `/api/auth/session` | Check the current user and invitation requirement. |
 | POST | `/api/auth/register`, `/api/auth/login`, `/api/auth/logout` | Create an account, start a session or sign out. |
-| GET | `/api/repos` | List the account’s repositories, Groq availability and upload limit. |
-| POST | `/api/import` | Send multipart `url` and optional `branch`, or an `archive` file. Add `target` to refresh an existing repository. |
-| GET | `/api/jobs/{job}` | Poll a local import job. Vercel imports finish in the original request. |
+| GET | `/api/repos` | List repositories and read `groq`, `upload_mib` and `shared_progress` for the current session. |
+| POST | `/api/import` | Send multipart `url` and optional `branch`, or an `archive` file. Use `target` for a refresh and `progress_id` for shared tracking. |
+| GET | `/api/jobs/{job}` | Read the signed-in account’s latest import checkpoint, result or error. |
 | GET | `/api/repos/{repo}?compact=true` | Load the overview, latest chat and older titles. Omit the query parameter for the full history. |
 | GET | `/api/repos/{repo}/chats/{cid}` | Load one complete conversation. |
 | GET | `/api/repos/{repo}/file?path=...` | Read one indexed source file. |
@@ -226,7 +267,27 @@ The [local OpenAPI schema](http://127.0.0.1:8000/openapi.json) describes request
 | DELETE | `/api/repos/{repo}/chats/{cid}` | Delete one conversation. |
 | DELETE | `/api/repos/{repo}` | Remove an imported repository and its conversations. |
 
-For example, send this body to `POST /api/repos/demo/ask` after signing in.
+### Track an import from a custom client
+
+1. Read `shared_progress` from `GET /api/repos`.
+2. When it is `true`, generate a fresh ID of 32 lowercase hexadecimal characters, for example with Python’s `uuid.uuid4().hex`. Include it as the multipart field `progress_id` in `POST /api/import`. While that request is pending, poll `GET /api/jobs/{progress_id}` using the same session. Reusing an unexpired ID on the same account returns HTTP 409.
+3. When it is `false`, submit the import without a progress ID. Poll `GET /api/jobs/{id}` with the ID returned by the POST.
+4. Display the latest `message` and `percent`. A successful result contains `repo` and `percent` equal to 100. Handle an `error` in a job result or a failed HTTP response from the import request.
+
+For example, an embedding checkpoint can look like this.
+
+```json
+{
+  "message": "Embedding 1 of 382 chunks",
+  "percent": 15
+}
+```
+
+On Vercel, clients that omit `progress_id` can still request a single JSON result or use `POST /api/import?progress=true` for newline-delimited JSON. The web client uses shared tracking so intermediate updates can arrive independently of the POST response.
+
+### Ask a question
+
+Send this body to `POST /api/repos/demo/ask` after signing in.
 
 ```json
 {
@@ -250,7 +311,7 @@ python evaluate.py
 
 | Check | Observed result | What it measures |
 | --- | --- | --- |
-| [Automated tests](tests/) | 32 passed | Imports, account isolation, repository refresh, compact responses, retrieval, citations and mocked Groq behavior |
+| [Automated tests](tests/) | 42 passed | Import progress, account isolation, repository refresh, compact responses, retrieval, citations and mocked Groq behavior |
 | [Top-1 retrieval](evaluate.py) | 12/12 | The first result came from the expected file. |
 | [Top-3 retrieval](evaluate.py) | 12/12 | The expected file appeared among the first three results. |
 
@@ -271,10 +332,12 @@ To check your own instance, open the browser’s Network panel and filter for `c
 | Individual file | Files larger than 128 KiB are skipped |
 | Indexed chunks | 2,000 per repository |
 
-For large projects, import a smaller module with its manifests and tests. Local imports run in a background job held by one Python process. Vercel completes indexing during the upload request. If a request times out, check the repository list before retrying with fewer files.
+For large projects, upload a ZIP containing one module, its manifests and its tests. The GitHub download limit applies to the whole compressed archive before CodeMind filters out binary files. To explore CodeMind itself, make a source ZIP with `backend/`, `web/src/`, `web/package.json` and `requirements.txt`. Leave out `model/`, `node_modules/`, generated assets and secrets.
 
 | Symptom | What to check |
 | --- | --- |
+| Import stays on “Indexing…” and then opens | Check `/api/health` for `shared-v2` on Vercel. Hard-refresh the page and look for `jobs/` requests during a longer import. Verify that both services deployed the same commit. |
+| Status request returns 404 | An early poll can arrive before the upload finishes. If it persists, check the session and job ID. Expired jobs and jobs owned by another account also return 404. |
 | Old sidebar or missing homepage locally | Rebuild with `npm ci` and `npm run build` inside `web/`. Restart FastAPI and hard-refresh the browser. |
 | Vercel reports a missing CSS file under `web/dist` | Check that the Vite service builds to `dist-vercel`, its output directory matches and the Python function excludes `web/**`. |
 | Slow first visit | The server or database may be waking up. Older repositories also need a one-time overview. Use the Network panel to distinguish a slow request from a slow render. |
@@ -290,8 +353,9 @@ For large projects, import a smaller module with its manifests and tests. Local 
 | [main.py](backend/main.py) · [auth.py](backend/auth.py) | API routes, import jobs, sessions and access checks |
 | [ingest.py](backend/ingest.py) · [search.py](backend/search.py) | File filtering, parsing, embeddings, hybrid ranking and call tracing |
 | [overview.py](backend/overview.py) · [answers.py](backend/answers.py) | Stack detection, answer formatting and source references |
-| [store.py](backend/store.py) | SQL persistence, compact repository views and cached indexes |
+| [store.py](backend/store.py) | SQL persistence, shared import status, compact repository views and cached indexes |
 | [app.jsx](web/src/app.jsx) · [Access.jsx](web/src/Access.jsx) · [Answer.jsx](web/src/Answer.jsx) | Sidebar, workspace, authentication, Markdown and clickable citations |
+| [test_shared_progress.py](tests/test_shared_progress.py) · [test_import_progress.py](tests/test_import_progress.py) | Progress during an active import, account isolation, expiry, upload limits, streaming and local polling |
 | [test_repository_switch.py](tests/test_repository_switch.py) | Overview compatibility, refresh behavior and account isolation |
 
 For older shared databases, review the [upgrade guide](UPGRADE.md) before assigning legacy repositories. The bundled encoder has its own [model attribution](model/README.md) and [Apache 2.0 license](model/LICENSE.txt). See the [frontend notices](web/THIRD_PARTY_NOTICES.txt) for third-party dependencies.
