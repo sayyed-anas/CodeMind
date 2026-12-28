@@ -94,7 +94,42 @@ const modes = {
 };
 const steps = [Globe, ShoppingCart, CreditCard, Database];
 const mark = <img className="mark" src="/mark.svg" alt="" />;
-async function api(path, data, method, signal) {
+// A network read can contain part of one record or several complete records.
+// Only a saved repository ID counts as success, even if the HTTP status is 200.
+async function readImport(response, onProgress) {
+  const interrupted =
+    "Import connection interrupted. Check the repository list before retrying.";
+  if (!response.body) throw Error(interrupted);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read().catch(() => {
+        throw Error(interrupted);
+      });
+      pending += decoder.decode(value, { stream: !done });
+      const lines = pending.split("\n");
+      pending = done ? "" : lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let event;
+        try {
+          event = JSON.parse(line);
+        } catch {
+          throw Error(interrupted);
+        }
+        if (event.error) throw Error(event.error);
+        if (event.repo) return event;
+        if (Number.isFinite(event.percent) && event.message) onProgress(event);
+      }
+      if (done) throw Error(interrupted);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+async function api(path, data, method, signal, onProgress) {
   const res = await fetch("/api" + path, {
     method: method || (data ? "POST" : "GET"),
     cache: "no-store",
@@ -114,6 +149,13 @@ async function api(path, data, method, signal) {
         : {}),
   });
   sessionExpired(res);
+  if (
+    onProgress &&
+    res.ok &&
+    res.headers.get("content-type")?.includes("application/x-ndjson")
+  ) {
+    return readImport(res, onProgress);
+  }
   const obj = await res
     .json()
     .catch(() => ({ detail: "Unexpected server response" }));
@@ -544,33 +586,72 @@ function Viewer({ file: f, close, copy, focus }) {
     </Modal>
   );
 }
+function ImportProgress({ job }) {
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const start = Date.now();
+    const timer = setInterval(
+      () => setSeconds(Math.floor((Date.now() - start) / 1000)),
+      1000,
+    );
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <div className="import-progress">
+      <div className="row justify-between" role="status">
+        <b>{job.message}</b>
+        {job.percent != null && <strong>{job.percent}%</strong>}
+      </div>
+      <progress
+        aria-label="Repository import"
+        max="100"
+        value={job.percent ?? undefined}
+      />
+      <small>{seconds}s elapsed · Keep this window open</small>
+    </div>
+  );
+}
 function Importer({ close, done, target, uploadMiB }) {
   const [zip, setZip] = useState(target?.kind === "ZIP"),
     [job, setJob] = useState(null),
     [error, fail] = useState("");
   async function submit(e) {
     e.preventDefault();
+    if (job) return;
     fail("");
-    setJob({ message: "Starting import", percent: 0 });
+    const finish = async (id) => {
+      setJob({ message: "Index saved. Opening repository…", percent: 100 });
+      await done(id);
+    };
     try {
       const data = new FormData(e.currentTarget);
       if (target) data.set("target", target.id);
       if (zip && data.get("archive").size > uploadMiB * 1024 * 1024)
         throw Error("Choose a ZIP of " + uploadMiB + " MiB or less.");
       setJob({
-        message: "Indexing source files. Keep this window open.",
+        message: zip ? "Uploading ZIP…" : "Starting GitHub import…",
         percent: null,
       });
-      const { id, repo } = await api("/import", data);
+      const { id, repo } = await api(
+        "/import?progress=true",
+        data,
+        "POST",
+        undefined,
+        setJob,
+      );
       if (repo) {
-        await done(repo);
+        await finish(repo);
         return;
       }
+      if (!id)
+        throw Error(
+          "No import result received. Check the repository list before retrying.",
+        );
       while (true) {
         const info = await api("/jobs/" + id);
         if (info.error) throw Error(info.error);
         if (info.repo) {
-          await done(info.repo);
+          await finish(info.repo);
           return;
         }
         setJob(info);
@@ -587,10 +668,12 @@ function Importer({ close, done, target, uploadMiB }) {
       close={close}
     >
       <form className="form" onSubmit={submit}>
+        {job && <ImportProgress job={job} />}
         {!target && (
           <div className="tabs">
             <button
               type="button"
+              disabled={!!job}
               className={!zip ? "on" : ""}
               onClick={() => setZip(false)}
             >
@@ -599,6 +682,7 @@ function Importer({ close, done, target, uploadMiB }) {
             </button>
             <button
               type="button"
+              disabled={!!job}
               className={zip ? "on" : ""}
               onClick={() => setZip(true)}
             >
@@ -611,7 +695,13 @@ function Importer({ close, done, target, uploadMiB }) {
           <label className="drop">
             <UploadCloud />
             Select a source ZIP
-            <input required type="file" name="archive" accept=".zip" />
+            <input
+              required
+              type="file"
+              name="archive"
+              accept=".zip"
+              disabled={!!job}
+            />
           </label>
         ) : target ? (
           <p>
@@ -624,13 +714,18 @@ function Importer({ close, done, target, uploadMiB }) {
               <input
                 required
                 type="url"
+                disabled={!!job}
                 name="url"
                 placeholder="https://github.com/owner/project"
               />
             </label>
             <label>
               Branch (optional)
-              <input name="branch" placeholder="Default branch" />
+              <input
+                name="branch"
+                placeholder="Default branch"
+                disabled={!!job}
+              />
             </label>
           </>
         )}
@@ -640,16 +735,11 @@ function Importer({ close, done, target, uploadMiB }) {
           default for chat. Choose Local search before asking about private
           code.
         </small>
-        {job && (
-          <>
-            <progress max="100" value={job.percent ?? undefined} />
-            <small>
-              {job.message}
-              {job.percent != null && " · " + job.percent + "%"}
-            </small>
-          </>
+        {error && (
+          <div className="error" role="alert">
+            {error}
+          </div>
         )}
-        {error && <div className="error">{error}</div>}
         <button className="primary" disabled={!!job}>
           {job ? <LoaderCircle className="animate-spin" /> : <Import />}
           {job ? "Indexing…" : target ? "Refresh index" : "Import and index"}

@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
+import asyncio
+import json
 import os
 import time
 import threading
@@ -12,7 +14,7 @@ import logging
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from typing import Literal, Annotated
@@ -166,19 +168,22 @@ def delete_chat(owner: Owner, repo: str, cid: str):
     return {"ok": True}
 
 
-def run_import(owner, job, name, url, branch, raw, target):
+def run_import(owner, job, name, url, branch, raw, target, report=None):
     def update(message, percent):
         if job is not None:
             jobs[owner, job] = dict(message=message, percent=percent)
+        if report is not None:
+            report(dict(message=message, percent=percent))
 
     try:
-        update("Reading source files", 5)
         if raw is not None:
+            update("Reading ZIP archive", 5)
             files = ingest.unpack(raw)
             branch = "snapshot"
         else:
+            update("Downloading from GitHub", 5)
             name, branch, files = ingest.github(url, branch)
-        update("Parsing symbols", 12)
+        update(f"Parsing source files ({len(files)})", 12)
         rid = target or uuid4().hex
         prev = snapshot(owner, rid)[1] if target else None
         data = build(files, prev, update)
@@ -190,6 +195,7 @@ def run_import(owner, job, name, url, branch, raw, target):
             url=url,
             count=len(files),
         )
+        update("Saving repository index", 96)
         with write_lock:
             if target and not store.revision(owner, target):
                 raise ValueError("The repository was removed.")
@@ -211,6 +217,30 @@ def run_import(owner, job, name, url, branch, raw, target):
     return result
 
 
+async def import_events(owner, name, url, branch, raw, target):
+    """Stream one import within this request, without a cross-instance job ID."""
+    loop = asyncio.get_running_loop()
+    events = asyncio.Queue()
+
+    def report(event):
+        loop.call_soon_threadsafe(events.put_nowait, event)
+
+    # Downloading, parsing, embedding and writing to SQL are blocking operations.
+    # Keep the event loop available to flush progress while those steps run.
+    worker = loop.run_in_executor(
+        None, run_import, owner, None, name, url, branch, raw, target, report
+    )
+    worker.add_done_callback(lambda _: events.put_nowait(None))
+    while True:
+        event = await events.get()
+        if event is None:
+            break
+        yield json.dumps(event) + "\n"
+    # The terminal record is authoritative, including failures after HTTP 200.
+    result = await worker
+    yield json.dumps(result) + "\n"
+
+
 @app.post("/api/import")
 def start_import(
     owner: Owner,
@@ -218,6 +248,7 @@ def start_import(
     branch: str = Form(""),
     target: str = Form(""),
     archive: UploadFile | None = File(None),
+    progress: bool = False,
 ):
     raw = archive.file.read(ingest.MAX_ZIP + 1) if archive else None
     name = Path(archive.filename or "project.zip").stem[:80] if archive else ""
@@ -238,8 +269,14 @@ def start_import(
         # A future request might land on an entirely different instance.
         if raw is not None and len(raw) > 4 * 1024**2:
             raise HTTPException(413, "Choose a ZIP of 4 MiB or less.")
-        result = run_import(owner, None, name, url.strip() if not archive else "",
-                            branch.strip(), raw, target)
+        args = (name, url.strip() if not archive else "", branch.strip(), raw, target)
+        if progress:
+            return StreamingResponse(
+                import_events(owner, *args),
+                media_type="application/x-ndjson",
+                headers={"X-Accel-Buffering": "no"},
+            )
+        result = run_import(owner, None, *args)
         if "error" in result:
             raise HTTPException(400, result["error"])
         return result
