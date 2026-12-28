@@ -9,10 +9,24 @@ from uuid import uuid4
 from sqlalchemy import create_engine, text, event
 from .search import ROOT, Index
 
-(ROOT / "data").mkdir(exist_ok=True)
-engine = create_engine(
-    os.getenv("DATABASE_URL") or "sqlite:///" + str(ROOT / "data/codemind.db")
-)
+SERVERLESS = os.getenv("CODEMIND_SERVERLESS") == "1"
+url = os.getenv("DATABASE_URL", "").strip()
+for prefix in ("postgres://", "postgresql://"):
+    if url.startswith(prefix):
+        url = "postgresql+psycopg://" + url[len(prefix):]
+        break
+if SERVERLESS and not url.startswith("postgresql+psycopg://"):
+    raise RuntimeError("Set DATABASE_URL to the Neon PostgreSQL connection string in Vercel and redeploy.")
+if not url:
+    (ROOT / "data").mkdir(exist_ok=True)
+    url = "sqlite:///" + str(ROOT / "data/codemind.db")
+options = {}
+if url.startswith("postgresql+psycopg://"):
+    options = dict(
+        pool_pre_ping=True, pool_size=2, max_overflow=2, pool_timeout=15,
+        connect_args={"connect_timeout": 15, "prepare_threshold": None},
+    )
+engine = create_engine(url, **options)
 if engine.dialect.name == "sqlite":
 
     @event.listens_for(engine, "connect")
@@ -41,6 +55,9 @@ def initialize():
             old_id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES cm_users(id))""",
     ]
     with engine.begin() as db:
+        if engine.dialect.name == "postgresql":
+            # Serialize first-run table creation across concurrent cold starts.
+            db.execute(text("SELECT pg_advisory_xact_lock(7815319002)"))
         for statement in schema:
             db.execute(text(statement))
 

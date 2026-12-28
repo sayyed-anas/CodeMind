@@ -1,0 +1,11 @@
+.venv
+.env
+.env.*
+__pycache__
+**/__pycache__/**
+data
+**/*.db
+**/*.sqlite*
+web/node_modules
+.pytest_cache
+.ruff_cache

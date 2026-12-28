@@ -509,7 +509,7 @@ function Viewer({ file: f, close, copy, focus }) {
     </Modal>
   );
 }
-function Importer({ close, done, target }) {
+function Importer({ close, done, target, uploadMiB }) {
   const [zip, setZip] = useState(target?.kind === "ZIP"),
     [job, setJob] = useState(null),
     [error, fail] = useState("");
@@ -520,9 +520,14 @@ function Importer({ close, done, target }) {
     try {
       const data = new FormData(e.currentTarget);
       if (target) data.set("target", target.id);
-      if (zip && data.get("archive").size > 15 * 1024 * 1024)
-        throw Error("Choose a ZIP under 15 MB.");
-      const { id } = await api("/import", data);
+      if (zip && data.get("archive").size > uploadMiB * 1024 * 1024)
+        throw Error("Choose a ZIP of " + uploadMiB + " MiB or less.");
+      setJob({ message: "Indexing source files. Keep this window open.", percent: null });
+      const { id, repo } = await api("/import", data);
+      if (repo) {
+        await done(repo);
+        return;
+      }
       while (true) {
         const info = await api("/jobs/" + id);
         if (info.error) throw Error(info.error);
@@ -592,15 +597,15 @@ function Importer({ close, done, target }) {
           </>
         )}
         <small>
-          Up to 15 MB zipped, 350 files and 2 MB of source. Remove secrets
+          ZIP uploads up to {uploadMiB} MiB. Up to 350 files and 2 MiB of source. Remove secrets
           before importing. If configured, Groq is the default for chat. Choose
           Local search before asking about private code.
         </small>
         {job && (
           <>
-            <progress max="100" value={job.percent} />
+            <progress max="100" value={job.percent ?? undefined} />
             <small>
-              {job.message} · {job.percent}%
+              {job.message}{job.percent != null && " · " + job.percent + "%"}
             </small>
           </>
         )}
@@ -838,6 +843,7 @@ function App({ user, logout }) {
   const [list, setList] = useState([]),
     [repo, pick] = useState(null),
     [data, setData] = useState(null),
+    [uploadMiB, setUploadMiB] = useState(4),
     [groq, setGroq] = useState(false);
   const [view, setView] = useState("chat"),
     [chatId, select] = useState(null),
@@ -895,6 +901,7 @@ function App({ user, logout }) {
       setData(details);
       setList(all.repos);
       setGroq(all.groq);
+      setUploadMiB(all.upload_mib || 4);
       defaultMode.current = all.groq ? "groq" : "local";
       setMode(defaultMode.current);
       pick(chosen);
@@ -1223,7 +1230,7 @@ function App({ user, logout }) {
                           {mode === "groq"
                             ? "Groq receives your question and selected repository context to generate an answer."
                             : groq
-                              ? "Local search finds relevant lines on this computer."
+                              ? "Local search runs on the CodeMind server."
                               : "Local search is active. Set GROQ_API_KEY and GROQ_MODEL in .env and restart to enable Groq."}
                         </p>
                         {[
@@ -1410,6 +1417,7 @@ function App({ user, logout }) {
       )}
       {dialog?.type === "import" && (
         <Importer
+          uploadMiB={uploadMiB}
           target={dialog.target}
           close={close}
           done={async (id) => {
@@ -1479,7 +1487,7 @@ function App({ user, logout }) {
             <h3>Answer mode</h3>
             <p>
               Configured workspaces start new chats with Groq. Local search runs
-              on this computer. Groq sends your question, up to three previous
+              on the CodeMind server. Groq sends your question, up to three previous
               exchanges and selected code excerpts or a project summary to Groq
               for generated answers.
             </p>

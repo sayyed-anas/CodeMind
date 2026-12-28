@@ -33,7 +33,8 @@ write_lock = threading.Lock()
 @asynccontextmanager
 async def lifespan(app):
     store.initialize()
-    demo.template()
+    if not store.SERVERLESS:
+        demo.template()
     yield
 
 
@@ -46,7 +47,8 @@ queue_lock = threading.Lock()
 @app.middleware("http")
 async def local_origin(request: Request, call_next):
     origin = request.headers.get("origin")
-    expected = os.getenv("PUBLIC_ORIGIN") or str(request.base_url).rstrip("/")
+    external = request.base_url.replace(scheme="https") if store.SERVERLESS else request.base_url
+    expected = os.getenv("PUBLIC_ORIGIN") or str(external).rstrip("/")
     if (
         origin
         and origin != expected.rstrip("/")
@@ -94,11 +96,19 @@ def groq_ready():
     return all(os.getenv(k, "").strip() for k in ("GROQ_API_KEY", "GROQ_MODEL"))
 
 
+@app.get("/api/health")
+def health():
+    with store.engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+    return {"ok": True, "database": store.engine.dialect.name}
+
+
 @app.get("/api/repos")
 def list_repos(owner: Owner):
     return dict(
         repos=store.repos(owner),
         groq=groq_ready(),
+        upload_mib=4 if store.SERVERLESS else 15,
     )
 
 
@@ -149,7 +159,8 @@ def delete_chat(owner: Owner, repo: str, cid: str):
 
 def run_import(owner, job, name, url, branch, raw, target):
     def update(message, percent):
-        jobs[owner, job] = dict(message=message, percent=percent)
+        if job is not None:
+            jobs[owner, job] = dict(message=message, percent=percent)
 
     try:
         update("Reading source files", 5)
@@ -174,18 +185,21 @@ def run_import(owner, job, name, url, branch, raw, target):
             if target and not store.revision(owner, target):
                 raise ValueError("The repository was removed.")
             store.save(owner, info, data)
-        jobs[owner, job] = dict(repo=rid, percent=100)
+        result = dict(repo=rid, percent=100)
     except ValueError as exc:
-        jobs[owner, job] = dict(error=str(exc)[:240])
+        result = dict(error=str(exc)[:240])
     except httpx.HTTPError:
-        jobs[owner, job] = dict(
+        result = dict(
             error="GitHub download failed. Check public access and branch, or upload a ZIP."
         )
     except Exception:
         logging.exception("Import failed")
-        jobs[owner, job] = dict(
+        result = dict(
             error="Import failed. Check the server log or use a smaller ZIP."
         )
+    if job is not None:
+        jobs[owner, job] = result
+    return result
 
 
 @app.post("/api/import")
@@ -210,6 +224,16 @@ def start_import(
         name, url, branch = info["name"], info["url"], info["branch"]
     if not archive and not url:
         raise HTTPException(400, "Choose a ZIP or enter a GitHub URL.")
+    if store.SERVERLESS:
+        # All indexing and persistence finish before this request returns.
+        # A future request might land on an entirely different instance.
+        if raw is not None and len(raw) > 4 * 1024**2:
+            raise HTTPException(413, "Choose a ZIP of 4 MiB or less.")
+        result = run_import(owner, None, name, url.strip() if not archive else "",
+                            branch.strip(), raw, target)
+        if "error" in result:
+            raise HTTPException(400, result["error"])
+        return result
     with queue_lock:
         active = [key for key, entry in jobs.items() if entry.get("percent", 100) < 100]
         if any(key[0] == owner for key in active):
