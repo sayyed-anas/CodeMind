@@ -9,3 +9,5 @@ data
 web/node_modules
 .pytest_cache
 .ruff_cache
+/web/dist/
+/web/dist-vercel/
